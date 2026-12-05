@@ -1530,7 +1530,7 @@ async fn connect_sv1_upstream(
 ) -> anyhow::Result<Sv1UpConn> {
     let conn = sv1::connect_pool(
         target,
-        user_identity,
+        Some(user_identity),
         Some(&RpcMessage::version_rolling_configure()),
     )
     .await?;

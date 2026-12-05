@@ -4620,8 +4620,7 @@ async fn an_sv1_miner_under_a_high_pool_difficulty_is_measured_on_its_own_target
         sellers: crate::store::SellerStore::new(db.clone()),
         orders: crate::orders::OrderStore::new(db.clone()),
     };
-    // Idle pool = the handshake pool; the rental targets it too, so the
-    // authorize resumes the rental without a switch.
+    // Idle pool = the handshake pool, and the rental targets it too.
     register_rig(&ctx.sellers, "bc1qSELLER.rig1", pool_target.clone()).await;
     let orders = ctx.orders.clone();
     let order = orders
@@ -4629,11 +4628,49 @@ async fn an_sv1_miner_under_a_high_pool_difficulty_is_measured_on_its_own_target
         .await
         .unwrap();
     tokio::spawn(async move {
-        let (sock, peer) = proxy.accept().await.unwrap();
-        let _ = crate::proto::relay::handle_seller_miner(sock, peer.to_string(), ctx).await;
+        loop {
+            let (sock, peer) = proxy.accept().await.unwrap();
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                let _ = crate::proto::relay::handle_seller_miner(sock, peer.to_string(), ctx).await;
+            });
+        }
     });
 
-    let sock = TcpStream::connect(proxy_addr).await.unwrap();
+    // The first connection handshakes on the bootstrap, which is not logged in
+    // as the worker; this miner takes no live extranonce change, so the
+    // authorize sends it `client.reconnect` and the second connection
+    // handshakes on the rental's pool.
+    // An address of its own: reconnect hints are keyed by the miner's IP, and
+    // every other SV1 test miner on 127.0.0.1 would take this one's.
+    let from: std::net::SocketAddr = "127.0.0.44:0".parse().unwrap();
+    let connect = || async {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(from).unwrap();
+        socket.connect(proxy_addr).await.unwrap()
+    };
+    let sock = connect().await;
+    let (r, mut w) = sock.into_split();
+    let mut lines = BufReader::new(r).lines();
+    w.write_all(b"{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[]}\n")
+        .await
+        .unwrap();
+    sv1_read_until(&mut lines, |v| v.get("id") == Some(&json!(1))).await;
+    w.write_all(
+        b"{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\"bc1qSELLER.rig1\",\"x\"]}\n",
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        sv1_read_until(&mut lines, |v| {
+            v.get("method") == Some(&json!("client.reconnect"))
+        }),
+    )
+    .await
+    .expect("the miner was never told to reconnect");
+
+    let sock = connect().await;
     let (r, mut w) = sock.into_split();
     let mut lines = BufReader::new(r).lines();
     w.write_all(b"{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[]}\n")

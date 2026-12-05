@@ -182,14 +182,17 @@ pub struct PoolConn {
 }
 
 /// Connect to an SV1 pool and run `configure` (when given) → `subscribe` →
-/// `authorize`.
+/// `authorize` (when `authorize_as` is given).
 ///
-/// `user_identity` is the worker the connection authorizes as. The caller
+/// `authorize_as` is the worker the connection authorizes as. The caller
 /// submits shares under the same name: strict pools (e.g. ckpool) reject a
 /// submit whose worker differs from the authorized one ("Worker mismatch").
+///
+/// `None` stops after `subscribe`: the connection is for the pool's
+/// extranonce and carries no login, so no share may be submitted on it.
 pub async fn connect_pool(
     target: &UpstreamTarget,
-    user_identity: &str,
+    authorize_as: Option<&str>,
     configure: Option<&RpcMessage>,
 ) -> anyhow::Result<PoolConn> {
     let tcp = TcpStream::connect(&target.url)
@@ -216,15 +219,17 @@ pub async fn connect_pool(
     let (extranonce1, extranonce2_size) =
         parse_subscribe_result(&sub_resp).ok_or_else(|| anyhow::anyhow!("bad subscribe result"))?;
 
-    let auth = RpcMessage::request(
-        json!(3),
-        "mining.authorize",
-        json!([user_identity, target.password]),
-    );
-    write.write_all(auth.to_line().as_bytes()).await?;
-    read_response(&mut read, &mut prelude)
-        .await?
-        .check_authorized()?;
+    if let Some(worker) = authorize_as {
+        let auth = RpcMessage::request(
+            json!(3),
+            "mining.authorize",
+            json!([worker, target.password]),
+        );
+        write.write_all(auth.to_line().as_bytes()).await?;
+        read_response(&mut read, &mut prelude)
+            .await?
+            .check_authorized()?;
+    }
 
     Ok(PoolConn {
         read,

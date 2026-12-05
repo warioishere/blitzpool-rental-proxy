@@ -6,7 +6,9 @@
 //!   RENTAL_PROXY_LISTEN     (default 0.0.0.0:3333) — the one downstream port;
 //!                           SV1 and SV2 are told apart per connection.
 //!   RENTAL_PROXY_POOL_URL   host:port of the SV1 handshake-bootstrap pool
-//!   RENTAL_PROXY_POOL_USER  account/worker at that pool
+//!   RENTAL_PROXY_POOL_USER  account at that pool; the handshake uses it only
+//!                           when the pool speaks SV2 alone (it subscribes to
+//!                           an SV1 pool without logging in)
 //!   RENTAL_PROXY_POOL_PASS  (default "x")
 
 use crate::session::UpstreamTarget;

@@ -3,7 +3,8 @@
 //! Per-connection SV1 relay with a swappable upstream.
 //!
 //! Full-proxy model: the proxy drives the upstream handshake itself
-//! (`configure`→`subscribe`→`authorize`) and synthesizes the miner-facing
+//! (`configure`→`subscribe`→`authorize`; no `authorize` on the bootstrap pool)
+//! and synthesizes the miner-facing
 //! handshake (`mining.configure` reply + `mining.subscribe` reply carrying the
 //! upstream's extranonce).
 //!
@@ -152,6 +153,10 @@ struct Inner {
     /// True from an upstream's install until its reader ends; see
     /// [`crate::session::live_rental`].
     upstream_alive: bool,
+    /// The active upstream is the bootstrap handshake's connection, which is
+    /// not logged in as this miner's worker (see [`UpstreamLogin::Bootstrap`]).
+    /// Cleared by the first switch; a session never returns to it.
+    on_bootstrap: bool,
     /// The miner's share gate (its own difficulty, the shares it judges). Set
     /// by the first upstream install; every line to the miner and every submit
     /// from it passes through it.
@@ -262,8 +267,18 @@ impl Session {
     }
 
     /// Switch back to the seller's default upstream (a rental ends).
+    ///
+    /// A session still on its bootstrap handshake has no default upstream yet
+    /// and nothing to restore: the caller reconnects the miner, and the fresh
+    /// handshake fetches a new extranonce.
     pub async fn revert(self: &Arc<Self>) -> anyhow::Result<()> {
-        let default = self.inner.lock().await.default_target.clone();
+        let default = {
+            let i = self.inner.lock().await;
+            if i.on_bootstrap {
+                return Ok(());
+            }
+            i.default_target.clone()
+        };
         self.swap_upstream(default, Routing::Idle).await
     }
 
@@ -277,8 +292,8 @@ impl Session {
     }
 
     /// Set the seller's configured default upstream and use it now (the miner
-    /// is idle). Applied when an extranonce-capable miner authorizes and its
-    /// rig's idle pool differs from the pool the handshake ran against.
+    /// is idle). Applied when an extranonce-capable miner authorizes on a
+    /// connection that is not already its rig's idle pool logged in as it.
     pub async fn set_default(self: &Arc<Self>, target: UpstreamTarget) -> anyhow::Result<()> {
         {
             self.inner.lock().await.default_target = target.clone();
@@ -328,15 +343,20 @@ impl Session {
         // Connect + handshake the new upstream BEFORE tearing down the old, so a
         // failed switch leaves the miner mining on the current upstream. Detection
         // picks passthrough (SV1) vs translation (SV2 buyer pool) automatically.
-        let raw = connect_raw(&target, configure.as_ref(), &user_identity)
-            .await
-            .map_err(|e| anyhow::anyhow!("switch: connect {}: {e}", target.url))?;
+        let raw = connect_raw(
+            &target,
+            configure.as_ref(),
+            UpstreamLogin::Worker(&user_identity),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("switch: connect {}: {e}", target.url))?;
 
         // Swap atomically (the reader is spawned inside the lock so the new
         // generation is visible before it can forward — no first-job drop),
         // and re-point the miner in the same hold of the lock.
         self.install_raw(raw, generation, target.clone(), routing, capable)
             .await;
+        self.inner.lock().await.on_bootstrap = false;
         if !capable {
             // Left connected, this miner would keep building on an extranonce1
             // the new upstream does not know, and the pool would reject every
@@ -567,20 +587,38 @@ struct Sv2RawUpstream {
     initial_diff: f64,
 }
 
+/// Who a handshake logs in to the upstream as.
+#[derive(Clone, Copy)]
+enum UpstreamLogin<'a> {
+    /// The worker the miner's shares are submitted under.
+    Worker(&'a str),
+    /// The handshake that answers `mining.subscribe` before the miner has named
+    /// its worker. All it is for is the extranonce, so an SV1 pool is not logged
+    /// in to at all: a placeholder login is one a pool may refuse and hang up
+    /// on. An SV2 pool hands out no extranonce without a channel, so there the
+    /// channel opens under the target's bare account.
+    Bootstrap,
+}
+
 /// Connect to `target`, auto-detecting SV1 (passthrough) vs SV2 (translate).
-/// `user_identity` is the worker the upstream is authorized + submitted under
-/// (SV1 authorize, or the SV2 Extended channel's account) — they must match so
-/// strict pools (e.g. ckpool) don't reject submits as "Worker mismatch".
+/// A [`UpstreamLogin::Worker`] is the name the upstream is authorized +
+/// submitted under (SV1 authorize, or the SV2 Extended channel's account) —
+/// they must match so strict pools (e.g. ckpool) don't reject submits as
+/// "Worker mismatch".
 async fn connect_raw(
     target: &UpstreamTarget,
     configure: Option<&RpcMessage>,
-    user_identity: &str,
+    login: UpstreamLogin<'_>,
 ) -> anyhow::Result<RawUpstream> {
+    let (sv1_authorize_as, sv2_identity) = match login {
+        UpstreamLogin::Worker(worker) => (Some(worker), worker),
+        UpstreamLogin::Bootstrap => (None, target.user.as_str()),
+    };
     // Native first: try SV1 (reusing its socket on success); if the pool doesn't
     // answer as SV1, it's an SV2 buyer pool → open an Extended channel + translate.
     match tokio::time::timeout(
         translate::UPSTREAM_PROBE_TIMEOUT,
-        sv1::connect_pool(target, user_identity, configure),
+        sv1::connect_pool(target, sv1_authorize_as, configure),
     )
     .await
     {
@@ -591,7 +629,7 @@ async fn connect_raw(
             } else if res.is_err() {
                 debug!(url = %target.url, "SV1 connect timed out; trying SV2 translation");
             }
-            connect_sv2_translate(target, user_identity).await
+            connect_sv2_translate(target, sv2_identity).await
         }
     }
 }
@@ -1151,27 +1189,32 @@ pub async fn handle_seller_miner(
     let (miner_r, miner_w) = miner.into_split();
 
     // Connect + handshake the upstream (protocol auto-detected). A hint names
-    // the worker, so the upstream is authorized as the worker the submits
-    // carry; the bootstrap handshake runs before the worker is known, so an
-    // SV2 channel opens under the bare account there and a later switch (at
-    // authorize/rent) re-opens with the worker.
-    let connect = |target: UpstreamTarget, identity: String| async move {
-        connect_raw(&target, None, &identity)
+    // the worker, so the upstream is logged in to as the worker the submits
+    // carry. The bootstrap handshake runs before the worker is known and logs
+    // in as nobody (see `UpstreamLogin::Bootstrap`); the authorize below moves
+    // the miner onto a connection that carries its worker.
+    let connect = |target: UpstreamTarget, identity: Option<String>| async move {
+        let login = match &identity {
+            Some(worker) => UpstreamLogin::Worker(worker),
+            None => UpstreamLogin::Bootstrap,
+        };
+        connect_raw(&target, None, login)
             .await
             .map_err(|e| anyhow::anyhow!("connect upstream {}: {e}", target.url))
     };
-    let (handshake_target, raw) = match (hint, &hinted_order) {
+    let (handshake_target, raw, on_bootstrap) = match (hint, &hinted_order) {
         (_, Some(order)) => {
-            order
+            let (target, raw) = order
                 .connect_with_fallback(|target| {
                     let identity = upstream_worker(&target.user, &order.worker);
-                    connect(target, identity)
+                    connect(target, Some(identity))
                 })
-                .await?
+                .await?;
+            (target, raw, false)
         }
         (Some(ReconnectHint::Pool { pool, worker }), _) => {
             let identity = upstream_worker(&pool.user, &worker);
-            (pool.clone(), connect(pool, identity).await?)
+            (pool.clone(), connect(pool, Some(identity)).await?, false)
         }
         _ => {
             let Some(target) = default_target else {
@@ -1180,8 +1223,7 @@ pub async fn handle_seller_miner(
                      register-only SV1 is unavailable without one — use SV2"
                 );
             };
-            let identity = target.user.clone();
-            (target.clone(), connect(target, identity).await?)
+            (target.clone(), connect(target, None).await?, true)
         }
     };
     // The order this handshake chose a pool of, with the primary it tried.
@@ -1224,13 +1266,15 @@ pub async fn handle_seller_miner(
             translating: false,
             subscribed: false,
             upstream_alive: false,
+            on_bootstrap,
             gate: None,
         }),
     });
 
     // Install the bootstrap upstream as `active` (spawns its reader/writer inside
     // the session lock so the generation is visible first; sets extranonce1/2 for
-    // the subscribe reply and stashes the initial set_difficulty/notify prelude).
+    // the subscribe reply and stashes whatever set_difficulty/notify prelude the
+    // handshake brought).
     let generation = {
         let mut i = session.inner.lock().await;
         i.generation_counter += 1;
@@ -1351,9 +1395,10 @@ pub async fn handle_seller_miner(
                             break;
                         }
                         // Register the worker and answer the authorize OURSELVES.
-                        // The upstream is authorized in the handshake/switch (with
-                        // the pool/buyer account), so we don't forward the miner's
-                        // authorize — and crucially, answering it now is what makes
+                        // The upstream is authorized by the proxy (with the
+                        // pool/buyer account, in a hinted handshake or the switch
+                        // below), so the miner's authorize is not forwarded.
+                        // Answering it now is also what makes
                         // the miner proceed to send suggest_difficulty +
                         // mining.extranonce.subscribe (it waits for the authorize
                         // result first). Without this the grace window below never
@@ -1388,19 +1433,25 @@ pub async fn handle_seller_miner(
                             // the order's current primary: a handshake pool that
                             // merely equals the fallback gets the primary tried
                             // first.
-                            let in_place = match &order {
-                                Some(o) => {
-                                    active == o.target
-                                        || (handshake_choice.as_ref().is_some_and(
-                                            |(id, primary)| *id == o.id && *primary == o.target,
-                                        ) && o.uses_pool(&active))
-                                }
-                                None => rig.as_ref() == Some(&active),
-                            };
+                            //
+                            // Never on the bootstrap handshake: that connection
+                            // is not logged in as this worker, so a pool that
+                            // equals the bootstrap target still needs the switch.
+                            let in_place = !session.inner.lock().await.on_bootstrap
+                                && match &order {
+                                    Some(o) => {
+                                        active == o.target
+                                            || (handshake_choice.as_ref().is_some_and(
+                                                |(id, primary)| {
+                                                    *id == o.id && *primary == o.target
+                                                },
+                                            ) && o.uses_pool(&active))
+                                    }
+                                    None => rig.as_ref() == Some(&active),
+                                };
                             if in_place {
-                                // Already on the right pool (resolved reconnect, or
-                                // the handshake pool happens to be it). No switch →
-                                // the miner keeps the correct extranonce.
+                                // Already on the right pool (a resolved reconnect).
+                                // No switch → the miner keeps the correct extranonce.
                                 if let Some(o) = &order {
                                     session.attach_order(o.id.clone()).await;
                                     info!(worker = %w, order = %o.id, upstream = %active.url, "resumed active rental (no switch)");
@@ -1460,7 +1511,14 @@ pub async fn handle_seller_miner(
                                             let upstream = session.active_target().await.url;
                                             info!(worker = %w, %upstream, "switched upstream (extranonce-capable)")
                                         }
-                                        Err(e) => warn!(worker = %w, error = %e, "upstream switch failed"),
+                                        Err(e) => {
+                                            // Its pool cannot be reached and the
+                                            // connection it is on may carry no
+                                            // login: drop it, so it comes back and
+                                            // tries again instead of idling.
+                                            warn!(worker = %w, error = %e, "upstream switch failed; dropping the miner");
+                                            break;
+                                        }
                                     }
                                 } else {
                                     // Can't take a live extranonce change → reconnect the
@@ -1544,8 +1602,9 @@ mod tests {
         assert_eq!(peer_ip("nohost"), "nohost");
     }
 
-    /// Minimal SV1 pool: completes the `subscribe` (handing back `en1`) +
-    /// `authorize` handshake so [`sv1::connect_pool`] succeeds, then idles.
+    /// Minimal SV1 pool: completes the `configure` + `subscribe` (handing back
+    /// `en1`) + `authorize` handshake so [`sv1::connect_pool`] succeeds, then
+    /// idles.
     pub(crate) async fn mock_sv1_pool(listener: TcpListener, en1: String) -> anyhow::Result<()> {
         // Loop-accept so protocol detection's probe connection and the real
         // connect are both served (real pools accept many connections).
@@ -1566,6 +1625,10 @@ mod tests {
                             4
                         ]),
                         Some("mining.authorize") => json!(true),
+                        Some("mining.configure") => json!({
+                            "version-rolling": true,
+                            "version-rolling.mask": "1fffe000"
+                        }),
                         _ => continue,
                     };
                     let reply = RpcMessage::response(msg.id.clone(), result);
@@ -1581,7 +1644,9 @@ mod tests {
         target: &UpstreamTarget,
         died_tx: mpsc::UnboundedSender<u64>,
     ) -> Arc<Session> {
-        let conn = sv1::connect_pool(target, &target.user, None).await.unwrap();
+        let conn = sv1::connect_pool(target, Some(&target.user), None)
+            .await
+            .unwrap();
         let (to_miner, _to_miner_rx) = mpsc::unbounded_channel::<String>();
         let (to_up, up_rx) = mpsc::unbounded_channel::<String>();
         let session = Arc::new(Session {
@@ -1613,6 +1678,7 @@ mod tests {
                 translating: false,
                 subscribed: false,
                 upstream_alive: false,
+                on_bootstrap: false,
                 gate: None,
             }),
         });
@@ -2023,9 +2089,9 @@ pub(crate) mod sv2_translate_tests {
         proxy_addr
     }
 
-    /// Log a miner in as `worker`. An extranonce-capable miner is moved
-    /// within the connection when the handshake pool is not the one it
-    /// should mine on, any other one is sent `client.reconnect`.
+    /// Log a miner in as `worker`. An extranonce-capable miner is then moved
+    /// within the connection onto the pool it should mine on, any other one
+    /// is sent `client.reconnect`.
     async fn login_sv1(miner: &mut MockSv1Miner, worker: &str, extranonce: bool) {
         miner
             .send(r#"{"id":2,"method":"mining.subscribe","params":["miner/1"]}"#)
@@ -2079,6 +2145,89 @@ pub(crate) mod sv2_translate_tests {
     async fn down_pool() -> UpstreamTarget {
         use crate::probe::tests::{sv1_pool, switchable, Sv1Pool};
         switchable(&sv1_pool(Sv1Pool::Refuse).await).await.0
+    }
+
+    /// Log `worker` in through a proxy whose handshake pool is `bootstrap` and
+    /// whose rig mines on `rig_pool`, and wait for the rig pool's first job.
+    /// The pool behind both sends work only to a login as the rig's upstream
+    /// worker, so the job proves which login the miner ended up on.
+    async fn first_job_through_bootstrap(bootstrap_user: &str) {
+        use crate::probe::tests::{sv1_pool, Sv1Pool};
+        let worker = "bc1qSELLER.rig1";
+        let pool = sv1_pool(Sv1Pool::JobFor {
+            worker: upstream_worker("bc1qSELLER", worker),
+            height: 2,
+            prev: [0; 32],
+        })
+        .await;
+        let bootstrap = UpstreamTarget {
+            user: bootstrap_user.into(),
+            ..pool.clone()
+        };
+        let rig_pool = UpstreamTarget {
+            user: "bc1qSELLER".into(),
+            ..pool
+        };
+        let (ctx, _) = sv1_proxy_state(&bootstrap).await;
+        ctx.sellers
+            .set(
+                worker.into(),
+                crate::store::Rig {
+                    default_pool: rig_pool,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let proxy_addr = spawn_sv1_proxy(ctx).await;
+
+        let mut miner = MockSv1Miner::connect(proxy_addr).await;
+        login_sv1(&mut miner, worker, true).await;
+        tokio::time::timeout(Duration::from_secs(5), miner.read_method("mining.notify"))
+            .await
+            .expect("the miner should get its rig pool's job within 5s");
+    }
+
+    /// The handshake pool refuses the account the proxy is configured with for
+    /// it. The handshake needs the pool's extranonce only, so the miner still
+    /// gets to name its worker and is moved onto its rig's pool.
+    #[tokio::test]
+    async fn an_sv1_miner_logs_in_through_a_bootstrap_pool_that_refuses_the_bootstrap_account() {
+        first_job_through_bootstrap("rental-proxy-bootstrap").await;
+    }
+
+    /// The rig's pool cannot be reached when the miner authorizes. The
+    /// handshake connection carries no login to fall back on, so the miner is
+    /// dropped and retries by reconnecting.
+    #[tokio::test]
+    async fn an_sv1_miner_whose_rig_pool_is_down_is_dropped_rather_than_left_on_the_bootstrap() {
+        use crate::probe::tests::{sv1_pool, Sv1Pool};
+        let worker = "bc1qSELLER.rig1";
+        let bootstrap = sv1_pool(Sv1Pool::Silent).await;
+        let (ctx, _) = sv1_proxy_state(&bootstrap).await;
+        ctx.sellers
+            .set(
+                worker.into(),
+                crate::store::Rig {
+                    default_pool: down_pool().await,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let proxy_addr = spawn_sv1_proxy(ctx).await;
+
+        let mut miner = MockSv1Miner::connect(proxy_addr).await;
+        login_sv1(&mut miner, worker, true).await;
+        await_sv1_closed(&mut miner).await;
+    }
+
+    /// The rig's pool is the handshake pool, account included. The handshake
+    /// connection is not logged in, so the miner is moved onto a connection
+    /// that is, rather than left where it is.
+    #[tokio::test]
+    async fn an_sv1_miner_whose_rig_pool_is_the_bootstrap_pool_is_logged_in_as_its_worker() {
+        first_job_through_bootstrap("bc1qSELLER").await;
     }
 
     #[tokio::test]
@@ -2240,7 +2389,7 @@ pub(crate) mod sv2_translate_tests {
         );
         let proxy_addr = spawn_sv1_proxy(ctx).await;
 
-        let mut m1 = MockSv1Miner::connect(proxy_addr).await;
+        let mut m1 = MockSv1Miner::connect_from(proxy_addr, "127.0.0.45".parse().unwrap()).await;
         login_sv1(&mut m1, worker, true).await;
         await_rented_on(&registry, worker, &fallback.url).await;
 
@@ -2270,7 +2419,7 @@ pub(crate) mod sv2_translate_tests {
         assert_eq!(round!(), moved, "three passes in a row");
 
         await_sv1_closed(&mut m1).await;
-        let mut m2 = MockSv1Miner::connect(proxy_addr).await;
+        let mut m2 = MockSv1Miner::connect_from(proxy_addr, "127.0.0.45".parse().unwrap()).await;
         login_sv1(&mut m2, worker, true).await;
         await_rented_on(&registry, worker, &primary.url).await;
         assert_eq!(
@@ -2302,7 +2451,7 @@ pub(crate) mod sv2_translate_tests {
             .unwrap();
         let proxy_addr = spawn_sv1_proxy(ctx).await;
 
-        let mut m1 = MockSv1Miner::connect(proxy_addr).await;
+        let mut m1 = MockSv1Miner::connect_from(proxy_addr, "127.0.0.46".parse().unwrap()).await;
         login_sv1(&mut m1, worker, true).await;
         await_rented_on(&registry, worker, &pool_a.url).await;
 
@@ -2329,7 +2478,7 @@ pub(crate) mod sv2_translate_tests {
 
         await_sv1_closed(&mut m1).await;
 
-        let mut m2 = MockSv1Miner::connect(proxy_addr).await;
+        let mut m2 = MockSv1Miner::connect_from(proxy_addr, "127.0.0.46".parse().unwrap()).await;
         login_sv1(&mut m2, worker, true).await;
         let st = await_rented_on(&registry, worker, &pool_b.url).await;
         assert_eq!(st.order_id.as_deref(), Some(order.id.as_str()));
@@ -2468,8 +2617,9 @@ pub(crate) mod sv2_translate_tests {
             sellers: crate::store::SellerStore::new(db.clone()),
             orders: orders.clone(),
         };
-        // Rig idle = the bootstrap pool, so authorize stays put (no SV1 switch);
-        // the rental then switches to the SV2 buyer pool (the combo-3 path).
+        // Rig idle = the bootstrap pool: the authorize moves the miner onto a
+        // connection to it that is logged in as the worker. The rental then
+        // switches to the SV2 buyer pool (the combo-3 path).
         ctx.sellers
             .set(
                 "bc1qSELLER.rig1".into(),
@@ -2511,6 +2661,15 @@ pub(crate) mod sv2_translate_tests {
             json!(true),
             "authorize accepted"
         );
+        // The move onto the idle pool is done once its extranonce arrives; a
+        // rental switched in before that would be overtaken by it.
+        let idle_en = tokio::time::timeout(
+            Duration::from_secs(5),
+            miner.read_method("mining.set_extranonce"),
+        )
+        .await
+        .expect("miner gets set_extranonce for its idle pool");
+        assert_eq!(idle_en.as_array().unwrap()[0], json!("deadbeef"));
 
         // Rent: switch the session onto the SV2 buyer pool (translation).
         let sess = loop {

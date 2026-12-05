@@ -40,7 +40,9 @@ pub struct ProxyContext {
     /// worker from `OpenMiningChannel` before connecting upstream). SV1 must
     /// answer `mining.subscribe` (extranonce) *before* the worker is known at
     /// `mining.authorize`, so it needs a bootstrap pool to source that
-    /// extranonce; `None` ⇒ SV1 is unavailable, SV2 still works.
+    /// extranonce; `None` ⇒ SV1 is unavailable, SV2 still works. The proxy
+    /// subscribes there without logging in; the miner's authorize moves it
+    /// onto a connection that carries its worker, or drops it.
     pub default_target: Option<UpstreamTarget>,
     /// Live sessions, keyed by worker name (for the control API + rentals).
     pub registry: Arc<Registry>,

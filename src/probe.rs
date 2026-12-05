@@ -153,7 +153,7 @@ async fn sv1_first_job(
 ) -> Result<PoolJob, PoolRefusal> {
     let handshake = tokio::time::timeout(
         left(deadline, translate::UPSTREAM_PROBE_TIMEOUT),
-        sv1::connect_pool(target, identity, None),
+        sv1::connect_pool(target, Some(identity), None),
     )
     .await;
     let mut conn = match handshake {
@@ -438,7 +438,10 @@ pub(crate) mod tests {
                         },
                         _ => continue,
                     };
-                    if w.write_all(format!("{out}\n").as_bytes()).await.is_err() {
+                    // A refused login ends the connection, as a pool that hangs
+                    // up on it does.
+                    let refused = out.contains("Unauthorized worker");
+                    if w.write_all(format!("{out}\n").as_bytes()).await.is_err() || refused {
                         return;
                     }
                 }
