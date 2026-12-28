@@ -17,24 +17,23 @@
 //! through a fresh handshake; the swap keeps the rig's shared upstream current
 //! for the members that come back.
 //!
-//! Multiple mining channels per connection are supported. Every `OpenMiningChannel`
-//! — the miner's first as well as any additional one — is forwarded to the
-//! upstream as a `pending` open and finalized by the steady reader when its
-//! success arrives (assign a stable downstream id, map it, reply to the miner).
-//! Each channel maps its own downstream↔upstream `channel_id`. The only
-//! synchronous open is the switch re-open (see [`crate::proto::sv2::relay::open_on`]),
-//! which must stage the new upstream before the atomic swap.
+//! Multiple mining channels per connection are supported, each mapping its own
+//! downstream↔upstream `channel_id`. The first channel of an upstream connection
+//! and the re-opens of a switch are awaited before the connection is installed
+//! ([`crate::proto::sv2::relay::open_on`]): they show whether the pool takes the
+//! login at all. An open on a running upstream is `pending` until the steady
+//! reader sees the pool's answer, and an unanswered one retires the rig.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context};
+use anyhow::{anyhow, bail};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
@@ -62,7 +61,7 @@ use super::keys::NoiseKeys;
 use super::wire::{self, Sv2Frame};
 use crate::control::{AnySession, SessionStatus};
 use crate::orders::OrderStore;
-use crate::proto::ProxyContext;
+use crate::proto::{ProxyContext, LOGIN_TIMEOUT};
 use crate::session::{Delivery, Routing, UpstreamTarget};
 use crate::share_gate::{DeviceEstimate, ShareGate, Verdict};
 
@@ -108,7 +107,7 @@ pub(crate) enum OpenSpec {
 }
 
 impl OpenSpec {
-    fn request_id(&self) -> u32 {
+    pub(crate) fn request_id(&self) -> u32 {
         match self {
             OpenSpec::Standard { request_id, .. } | OpenSpec::Extended { request_id, .. } => {
                 *request_id
@@ -200,6 +199,13 @@ pub(crate) enum ProbeFailure {
 }
 
 impl ProbeFailure {
+    /// The failure itself, for a caller with no other protocol left to try.
+    pub(crate) fn into_error(self) -> anyhow::Error {
+        match self {
+            ProbeFailure::Unreachable(e) | ProbeFailure::NotSv2(e) => e,
+        }
+    }
+
     /// The single place a failed probe is judged. `Err` = propagate, the pool is
     /// not there and must not buy the miner a protocol downgrade; `Ok` = the pool
     /// answered and did not speak SV2, so the caller may translate.
@@ -227,28 +233,11 @@ impl ProbeFailure {
 /// judged on what it already told us (it answered) rather than on which layer
 /// happened to run out of time.
 pub(crate) async fn probe_sv2(target: &UpstreamTarget) -> Result<(Read, Write), ProbeFailure> {
-    let connected = tokio::time::timeout(
-        translate::UPSTREAM_PROBE_TIMEOUT,
-        TcpStream::connect(&target.url),
-    )
-    .await;
-    let tcp = match connected {
-        Ok(Ok(tcp)) => tcp,
-        // Refused, unroutable, or not even accepting inside the probe window:
-        // the pool is not there. Not a protocol verdict.
-        Ok(Err(e)) => {
-            return Err(ProbeFailure::Unreachable(
-                anyhow::Error::new(e).context(format!("connect upstream {}", target.url)),
-            ))
-        }
-        Err(_) => {
-            return Err(ProbeFailure::Unreachable(anyhow!(
-                "connect upstream {} timed out",
-                target.url
-            )))
-        }
-    };
-    let _ = tcp.set_nodelay(true);
+    // Refused, unroutable, or not even accepting inside the probe window: the
+    // pool is not there. Not a protocol verdict.
+    let tcp = crate::proto::connect_tcp(&target.url)
+        .await
+        .map_err(ProbeFailure::Unreachable)?;
     // Past the TCP connect every failure IS a protocol statement: the pool is
     // there, and it did not speak SV2.
     match tokio::time::timeout(translate::UPSTREAM_PROBE_TIMEOUT, setup_over(tcp, target)).await {
@@ -261,18 +250,9 @@ pub(crate) async fn probe_sv2(target: &UpstreamTarget) -> Result<(Read, Write), 
     }
 }
 
-/// Connect an upstream and run SetupConnection, returning the post-setup halves.
-pub(crate) async fn connect_setup(target: &UpstreamTarget) -> anyhow::Result<(Read, Write)> {
-    let tcp = TcpStream::connect(&target.url)
-        .await
-        .with_context(|| format!("connect upstream {}", target.url))?;
-    setup_over(tcp, target).await
-}
-
 /// The SV2 setup on an already-connected socket: Noise, then `SetupConnection`
 /// until its Success.
 async fn setup_over(tcp: TcpStream, target: &UpstreamTarget) -> anyhow::Result<(Read, Write)> {
-    let _ = tcp.set_nodelay(true);
     let authority = super::keys::parse_authority(&target.authority_pubkey)?;
     let stream = connect_with_noise(tcp, authority)
         .await
@@ -296,13 +276,11 @@ async fn setup_over(tcp: TcpStream, target: &UpstreamTarget) -> anyhow::Result<(
     }
 }
 
-/// Synchronously open a channel on an already-setup upstream and read until its
-/// success — the staging primitive for a rental switch. The switch must have the
-/// new upstream's channels fully open (new `channel_id`s known) *before* it
-/// atomically swaps `active`, so miner traffic is never routed to a channel that
-/// isn't open yet. The fresh-open path (initial + additional channels) instead
-/// finalizes through the steady reader; this is only used by [`Sv2Session::swap_upstream`].
-/// Open one channel on an already-set-up upstream connection.
+/// Open one channel on an already-set-up upstream connection, as `request_id`
+/// (unique on that connection), and wait for its success, for at most
+/// [`LOGIN_TIMEOUT`]. For the first channel of a connection, which carries the
+/// login, and for a switch, which needs every channel open before it swaps
+/// `active`. A channel opened later is finalized by the steady reader instead.
 ///
 /// `deferred` collects every frame that arrives before this channel's
 /// `OpenSuccess` and does not belong to the open itself — see the arm below for
@@ -313,11 +291,28 @@ pub(crate) async fn open_on(
     read: &mut Read,
     write: &mut Write,
     spec: &OpenSpec,
+    request_id: u32,
+    account: &str,
+    deferred: &mut Vec<Sv2Frame>,
+) -> anyhow::Result<ChannelInfo> {
+    tokio::time::timeout(
+        LOGIN_TIMEOUT,
+        open_and_wait(read, write, spec, request_id, account, deferred),
+    )
+    .await
+    .map_err(|_| anyhow!("the pool did not answer the channel open in time"))?
+}
+
+async fn open_and_wait(
+    read: &mut Read,
+    write: &mut Write,
+    spec: &OpenSpec,
+    request_id: u32,
     account: &str,
     deferred: &mut Vec<Sv2Frame>,
 ) -> anyhow::Result<ChannelInfo> {
     write
-        .write_frame(open_channel_upstream(spec, account, spec.request_id())?)
+        .write_frame(open_channel_upstream(spec, account, request_id)?)
         .await
         .map_err(|e| anyhow!("send OpenMiningChannel: {e:?}"))?;
     loop {
@@ -465,6 +460,10 @@ impl Channel {
     }
 }
 
+/// The generation of the upstream a channel open was sent on, its request_id
+/// there, and whether the pool opened it. The sender is dropped when that upstream is replaced.
+type OpenAnswer = (u64, u32, oneshot::Receiver<bool>);
+
 struct Inner {
     active: ActiveUpstream,
     generation_counter: u64,
@@ -497,6 +496,12 @@ struct Inner {
     /// Next proxy-assigned upstream request_id, unique across the shared upstream
     /// so concurrent same-rig opens don't collide in `pending`.
     next_up_req: u32,
+    /// The opens the pool has not answered yet, by request_id. Unlike
+    /// `pending` they outlive the member that asked: a miner that gives up
+    /// first does not make the pool any less stuck.
+    unanswered: HashMap<u32, oneshot::Sender<bool>>,
+    /// When the active upstream last sent anything.
+    heard: Instant,
     /// Downstream miner connections sharing this rig's upstream, keyed by a
     /// rig-local member id; each holds that connection's frame sink. Per-channel
     /// upstream frames route to the owning member; group-broadcast jobs fan out
@@ -573,25 +578,100 @@ impl Inner {
     /// Ask the active upstream to open a channel for `member`. The open is sent
     /// under a proxy-assigned request_id that is unique on this upstream (the
     /// miners' own ids can collide across bundled members) and is finalized by
-    /// the steady reader when the pool answers.
-    fn open_upstream_channel(&mut self, member: u32, spec: &OpenSpec) -> anyhow::Result<()> {
+    /// the steady reader when the pool answers. Returns the pool's answer, for
+    /// [`watch_open`].
+    fn open_upstream_channel(
+        &mut self,
+        member: u32,
+        spec: &OpenSpec,
+    ) -> anyhow::Result<OpenAnswer> {
         let account = crate::proto::relay::upstream_worker(&self.active.target.user, &self.label);
-        let up_req = self.next_up_req;
-        self.next_up_req += 1;
+        let up_req = self.take_up_req();
         let frame = open_channel_upstream(spec, &account, up_req)?;
         self.pending.insert(up_req, (member, spec.clone()));
         self.active
             .to_up
             .send(frame)
-            .map_err(|_| anyhow!("upstream writer gone"))
+            .map_err(|_| anyhow!("upstream writer gone"))?;
+        let (answered, answer) = oneshot::channel();
+        self.unanswered.insert(up_req, answered);
+        Ok((self.active.generation, up_req, answer))
+    }
+
+    /// A request id no other open on this rig's upstreams has.
+    fn take_up_req(&mut self) -> u32 {
+        let id = self.next_up_req;
+        self.next_up_req += 1;
+        id
+    }
+
+    /// Tell the miner behind the open `up_req` that it gets no channel, under
+    /// its own request_id.
+    fn open_refused(&mut self, up_req: u32) {
+        if let Some((member, spec)) = self.pending.remove(&up_req) {
+            if let (Some(sink), Ok(f)) = (
+                self.member_sink(member),
+                open_channel_error(spec.request_id(), "upstream rejected channel open"),
+            ) {
+                let _ = sink.send(f);
+            }
+        }
+    }
+
+    /// The pool answered the open `up_req`.
+    fn open_answered(&mut self, up_req: u32, opened: bool) {
+        if let Some(answered) = self.unanswered.remove(&up_req) {
+            let _ = answered.send(opened);
+        }
+    }
+
+    /// The pool opened a channel for `member`: assign a downstream id, map it,
+    /// and tell the miner.
+    fn channel_opened(&mut self, member: u32, spec: OpenSpec, mut info: ChannelInfo) {
+        let down_cid = self.next_down_cid;
+        self.next_down_cid += 1;
+        let diff = translate::difficulty_from_target(&info.target);
+        // Group first: the channel records the pair, so a later group-broadcast
+        // can find its members without a second map.
+        let down_group_id = self.map_group(info.group_channel_id, spec.is_extended());
+        let up_group_id = if spec.is_extended() {
+            info.group_channel_id
+        } else {
+            0
+        };
+        let gate = spec.gate(
+            info.extranonce_prefix.clone(),
+            info.extranonce_size,
+            Some(&info.target),
+        );
+        // The miner hashes against its gate's target, not the pool's.
+        info.target = gate.downstream_target().to_vec();
+        let reply = open_success_downstream(&spec, down_cid, down_group_id, &info);
+        self.register_channel(
+            down_cid,
+            info.up_channel_id,
+            spec,
+            diff,
+            member,
+            up_group_id,
+            down_group_id,
+            info.group_channel_id,
+            gate,
+        );
+        if let (Ok(reply), Some(sink)) = (reply, self.member_sink(member)) {
+            let _ = sink.send(reply);
+        }
+        info!(worker = %self.label, member, down_cid, up_cid = info.up_channel_id, down_group_id, "sv2 channel opened");
     }
 
     /// Drop the opens still pending on the upstream being replaced, returning
-    /// `(member, request_id)` for each so the member can be told to reopen.
+    /// `(member, request_id)` for each, the id being the miner's own, so the
+    /// member can be told to reopen.
     fn take_pending_opens(&mut self) -> Vec<(u32, u32)> {
+        self.unanswered.clear();
         self.pending
             .drain()
-            .map(|(request_id, (member, _))| (member, request_id))
+            .map(|(_, (member, spec))| (member, spec.request_id()))
             .collect()
     }
 
@@ -1030,9 +1110,17 @@ impl Sv2Session {
         // the whole loop and handed to the steady reader below.
         let mut deferred: Vec<Sv2Frame> = Vec::new();
         for (down_cid, owner, spec, down_group_id, device) in &specs {
-            let info = open_on(&mut read, &mut write, spec, &up_ident, &mut deferred)
-                .await
-                .map_err(|e| anyhow!("switch reopen channel {down_cid}: {e}"))?;
+            let up_req = self.inner.lock().await.take_up_req();
+            let info = open_on(
+                &mut read,
+                &mut write,
+                spec,
+                up_req,
+                &up_ident,
+                &mut deferred,
+            )
+            .await
+            .map_err(|e| anyhow!("switch reopen channel {down_cid}: {e}"))?;
             up_to_down.insert(info.up_channel_id, *down_cid);
             // Remap the new pool's group id onto the downstream group id THIS
             // channel's miner already knows, so its group-broadcast jobs keep
@@ -1138,75 +1226,28 @@ impl Sv2Session {
         if generation != i.active.generation {
             return; // stale upstream (already swapped away)
         }
+        i.heard = Instant::now();
 
-        // An additional channel (opened mid-session) succeeded upstream: assign
-        // a downstream id, map it, and tell the miner.
+        // A channel opened mid-session succeeded upstream.
         if mt == mining::MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS
             || mt == mining::MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL_SUCCESS
         {
-            if let Some(mut info) = parse_open_success(&mut frame) {
+            if let Some(info) = parse_open_success(&mut frame) {
+                i.open_answered(info.request_id, true);
                 if let Some((member, spec)) = i.pending.remove(&info.request_id) {
-                    let down_cid = i.next_down_cid;
-                    i.next_down_cid += 1;
-                    let diff = translate::difficulty_from_target(&info.target);
-                    // Group first: the channel records the pair, so a later
-                    // group-broadcast can find its members without a second map.
-                    let down_group_id = i.map_group(info.group_channel_id, spec.is_extended());
-                    let up_group_id = if spec.is_extended() {
-                        info.group_channel_id
-                    } else {
-                        0
-                    };
-                    let gate = spec.gate(
-                        info.extranonce_prefix.clone(),
-                        info.extranonce_size,
-                        Some(&info.target),
-                    );
-                    // The miner hashes against its gate's target, not the pool's.
-                    info.target = gate.downstream_target().to_vec();
-                    i.register_channel(
-                        down_cid,
-                        info.up_channel_id,
-                        spec.clone(),
-                        diff,
-                        member,
-                        up_group_id,
-                        down_group_id,
-                        info.group_channel_id,
-                        gate,
-                    );
-                    if let Ok(reply) =
-                        open_success_downstream(&spec, down_cid, down_group_id, &info)
-                    {
-                        if let Some(sink) = i.member_sink(member) {
-                            let _ = sink.send(reply);
-                        }
-                    }
-                    info!(worker = %i.label, member, down_cid, up_cid = info.up_channel_id, down_group_id, "sv2 additional channel opened");
+                    i.channel_opened(member, spec, info);
+                } else if let Ok(f) = close_channel_upstream(info.up_channel_id) {
+                    // The miner that asked is gone.
+                    let _ = i.active.to_up.send(f);
                 }
             }
             return;
         }
-        // An additional open was rejected: pass the error back to the member that
-        // asked for it (or fan out if the request is unknown, so no miner hangs).
+        // An additional open was rejected. The one that asked may be gone.
         if mt == mining::MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR {
-            match parse_open_error(&mut frame).and_then(|(req, _)| i.pending.remove(&req)) {
-                Some((member, spec)) => {
-                    // Rebuild with the miner's original request_id (the upstream
-                    // error echoes the proxy-assigned one the miner won't know).
-                    if let Some(sink) = i.member_sink(member) {
-                        if let Ok(f) =
-                            open_channel_error(spec.request_id(), "upstream rejected channel open")
-                        {
-                            let _ = sink.send(f);
-                        }
-                    }
-                }
-                None => {
-                    for sink in i.members.values() {
-                        let _ = sink.send(frame.clone());
-                    }
-                }
+            if let Some((req, _)) = parse_open_error(&mut frame) {
+                i.open_answered(req, false);
+                i.open_refused(req);
             }
             return;
         }
@@ -1313,7 +1354,11 @@ impl Sv2Session {
         // difficulty (proxy-authoritative) and credit the active rental.
         let mut order_credit: Option<(String, f64, u64)> = None;
         let mut order_reject: Option<(String, String)> = None;
-        if mt == mining::MESSAGE_TYPE_SUBMIT_SHARES_ERROR {
+        // A reject for a channel that is closed says nothing about the pool: it
+        // answers shares a departed miner had queued, their jobs long gone.
+        if mt == mining::MESSAGE_TYPE_SUBMIT_SHARES_ERROR
+            && i.channels.iter().any(|c| c.up_channel_id == up_cid)
+        {
             if let Some((_, code)) = parse_submit_error(&mut frame) {
                 order_reject = i.routing.order_id().map(|o| (o.to_string(), code));
             }
@@ -1424,16 +1469,20 @@ impl Sv2Session {
         &self,
         sink: mpsc::UnboundedSender<Sv2Frame>,
         spec: &OpenSpec,
-    ) -> Option<u32> {
+    ) -> Option<(u32, OpenAnswer)> {
         let mut i = self.inner.lock().await;
         if i.translating {
             return None;
         }
         let member = i.add_member(sink);
-        if let Err(e) = i.open_upstream_channel(member, spec) {
+        let answer = i.open_upstream_channel(member, spec).unwrap_or_else(|e| {
+            // The connection is gone: as good as a refusal.
             warn!(error = %e, "attach: additional channel open failed");
-        }
-        Some(member)
+            let (refuse, answer) = oneshot::channel();
+            let _ = refuse.send(false);
+            (i.active.generation, 0, answer)
+        });
+        Some((member, answer))
     }
 
     /// Detach a member: close its channels on the shared upstream (so the pool
@@ -1652,6 +1701,9 @@ fn spawn_sv1_translate_reader(
             }
             last.clear();
             last.extend(l.chars().take(300));
+            if let Some(why) = RpcMessage::parse(l).ok().and_then(|m| m.ends_upstream()) {
+                break why.to_string();
+            }
             handle_sv1_line(&session, generation, &state, down_cid, l).await;
         };
         // Pool closed/errored (an intentional swap aborts this task first).
@@ -1936,14 +1988,14 @@ impl Sv2Session {
         // doesn't answer as SV2, it's an SV1 buyer pool → translate.
         // An unreachable pool says nothing about protocols, so it must not buy
         // the miner a permanent downgrade — fail, and let the connect retry.
+        let up_ident = crate::proto::relay::upstream_worker(&target.user, worker);
         match probe_sv2(&target).await {
             Ok((read, write)) => {
-                self.install_sv2_initial(read, write, spec, target, routing, member)
+                self.install_sv2_initial(read, write, spec, &up_ident, target, routing, member)
                     .await
             }
             Err(f) => {
                 f.allow_translation(&target.url)?;
-                let up_ident = crate::proto::relay::upstream_worker(&target.user, worker);
                 let conn = connect_sv1_upstream(&target, &up_ident).await?;
                 self.install_sv1_translate_initial(conn, spec, up_ident, target, routing, member)
                     .await
@@ -1951,29 +2003,32 @@ impl Sv2Session {
         }
     }
 
-    /// Install an SV2 passthrough upstream and forward the miner's open (the
-    /// steady reader finalizes it on the pool's OpenSuccess).
+    /// Open the miner's channel on an SV2 pool as `account` and install the
+    /// connection. The open carries the login, so a pool that refuses or
+    /// ignores it is a failed connect, and the caller's fallback gets its turn.
+    #[allow(clippy::too_many_arguments)]
     async fn install_sv2_initial(
         self: &Arc<Self>,
-        read: Read,
-        write: Write,
+        mut read: Read,
+        mut write: Write,
         spec: OpenSpec,
+        account: &str,
         target: UpstreamTarget,
         routing: Routing,
         member: u32,
     ) -> anyhow::Result<()> {
+        let mut deferred = Vec::new();
+        let up_req = self.inner.lock().await.take_up_req();
+        let info = open_on(&mut read, &mut write, &spec, up_req, account, &mut deferred).await?;
         let (to_up, up_rx) = mpsc::unbounded_channel::<Sv2Frame>();
         let writer = spawn_writer(write, up_rx);
         let mut i = self.inner.lock().await;
-        // Nothing to replay: this path installs the FIRST channel of a fresh
-        // connection, so no earlier channel exists whose job could have arrived
-        // while it was opening. Every later channel is opened by the miner and
-        // handled by this reader.
-        let reader = spawn_upstream_reader(self.clone(), 0, read, Vec::new());
+        let reader = spawn_upstream_reader(self.clone(), 0, read, deferred);
         i.install_active(0, target, to_up, reader, writer);
         i.routing = routing;
         i.translating = false;
-        i.open_upstream_channel(member, &spec)
+        i.channel_opened(member, spec, info);
+        Ok(())
     }
 
     /// Install an SV1 translation upstream: open the channel locally (synthesize
@@ -2136,6 +2191,52 @@ impl Sv2Session {
     }
 }
 
+/// Take the rig out of service when its pool does not answer a channel open
+/// for [`LOGIN_TIMEOUT`], or refuses one while the rig has no channel: such a
+/// pool gives its miners no work, while its connection looks healthy and every
+/// miner that comes back would be put onto it again. The miners reconnect and
+/// build a fresh rig, which tries the rental's fallback too. While the pool
+/// still serves the rig's other channels, only the open is given up.
+async fn watch_open(
+    ctx: ProxyContext,
+    session: Arc<Sv2Session>,
+    worker: String,
+    (generation, up_req, answer): OpenAnswer,
+) {
+    let sent = Instant::now();
+    let refused = match tokio::time::timeout(LOGIN_TIMEOUT, answer).await {
+        Ok(Ok(false)) => true,
+        Err(_) => false,
+        // Opened, or the upstream was replaced meanwhile.
+        Ok(Ok(true) | Err(_)) => return,
+    };
+    let gate = ctx.sv2_rigs.gate(&worker).await;
+    let _hold = gate.lock().await;
+    let dropped = {
+        let mut i = session.inner.lock().await;
+        if i.retired || i.active.generation != generation {
+            return;
+        }
+        // A pool that serves the rig's other miners is not stuck: only the
+        // miner that asked goes without.
+        if !i.channels.is_empty() && (refused || i.heard > sent) {
+            i.open_refused(up_req);
+            return;
+        }
+        // A dead connection is counted by the supervisor already.
+        i.routing
+            .order_id()
+            .filter(|_| i.upstream_alive)
+            .map(str::to_string)
+    };
+    warn!(%worker, refused, "the pool opens no channel; retiring the rig");
+    if let Some(order_id) = dropped {
+        ctx.orders.note_upstream_drop(&order_id);
+    }
+    session.force_reconnect();
+    retire_rig(&ctx.sv2_rigs, &ctx.registry, &session, &worker).await;
+}
+
 /// Judge a miner's share frame with its channel's gate. Returns the verdict
 /// and the share's sequence number; anything the gate cannot read is
 /// forwarded unmeasured.
@@ -2267,7 +2368,7 @@ pub async fn handle_seller_miner_sv2(
     //    release/revert returns there; with none, the revert drops the members
     //    instead. Resolved under the gate, so a bundle, a retire and a fresh
     //    build all act on the same state.
-    let idle_target = ctx.sellers.default_pool(&worker).await;
+    let idle_target = ctx.sellers.default_pool(&worker).await?;
     let active_order = ctx
         .orders
         .active_for_worker(&worker, crate::orders::now_ms())
@@ -2309,7 +2410,11 @@ pub async fn handle_seller_miner_sv2(
                 rig.reconcile_routing(active_order.as_ref()).await;
                 rig.attach_member(to_miner.clone(), &spec)
                     .await
-                    .map(|member| (rig, member, reconnect_rx))
+                    .map(|(member, answer)| {
+                        let (ctx, watched, worker) = (ctx.clone(), rig.clone(), worker.clone());
+                        tokio::spawn(watch_open(ctx, watched, worker, answer));
+                        (rig, member, reconnect_rx)
+                    })
             }
         }
         _ => None,
@@ -2348,6 +2453,8 @@ pub async fn handle_seller_miner_sv2(
                     pending: std::collections::HashMap::new(),
                     next_down_cid: 1,
                     next_up_req: 1,
+                    unanswered: HashMap::new(),
+                    heard: Instant::now(),
                     members: std::collections::HashMap::new(),
                     next_member_id: 1,
                     routing: routing.clone(),
@@ -2382,10 +2489,22 @@ pub async fn handle_seller_miner_sv2(
                 )
             };
             let upstream = match &active_order {
-                Some(o) => o.connect_with_fallback(install).await?.0,
-                None => {
-                    install(open_target.clone()).await?;
-                    open_target.clone()
+                Some(o) => o
+                    .connect_with_fallback(install)
+                    .await
+                    .map(|(pool, ())| pool),
+                None => install(open_target.clone())
+                    .await
+                    .map(|()| open_target.clone()),
+            };
+            let upstream = match upstream {
+                Ok(pool) => pool,
+                Err(e) => {
+                    let _ = to_miner.send(open_channel_error(
+                        spec.request_id(),
+                        "upstream rejected channel open",
+                    )?);
+                    return Err(e);
                 }
             };
 
@@ -2406,7 +2525,10 @@ pub async fn handle_seller_miner_sv2(
                 Err(_) => true,
                 Ok(None) => {
                     routing.order_id().is_some()
-                        || ctx.sellers.default_pool(&worker).await.as_ref() != Some(&open_target)
+                        || !matches!(
+                            ctx.sellers.default_pool(&worker).await,
+                            Ok(Some(pool)) if pool == open_target
+                        )
                 }
             };
             if moved {
@@ -2472,6 +2594,17 @@ pub async fn handle_seller_miner_sv2(
                 // translated SV1 upstream carries a single extranonce1, so it
                 // can't multiplex extra channels — refuse them loudly.
                 if let Some(open) = parse_miner_open(&mut frame) {
+                    // One worker per connection, as on SV1: the rig's upstream
+                    // is logged in as this worker, and its rental would be
+                    // billed for the other one's shares.
+                    if open.worker != worker {
+                        warn!(%peer, %worker, other = %open.worker, "refused a second worker on one connection");
+                        let _ = to_miner.send(open_channel_error(
+                            open.spec.request_id(),
+                            "this connection already mines as another worker",
+                        )?);
+                        continue;
+                    }
                     let mut i = session.inner.lock().await;
                     if i.translating {
                         drop(i);
@@ -2483,8 +2616,12 @@ pub async fn handle_seller_miner_sv2(
                         }
                         continue;
                     }
-                    if let Err(e) = i.open_upstream_channel(member_id, &open.spec) {
-                        warn!(%worker, error = %e, "additional channel open failed");
+                    match i.open_upstream_channel(member_id, &open.spec) {
+                        Ok(answer) => {
+                            let (ctx, rig) = (ctx.clone(), session.clone());
+                            tokio::spawn(watch_open(ctx, rig, worker.clone(), answer));
+                        }
+                        Err(e) => warn!(%worker, error = %e, "additional channel open failed"),
                     }
                 }
             } else if wire::is_channel_scoped(mt) {
@@ -2538,6 +2675,11 @@ pub async fn handle_seller_miner_sv2(
                                 let _ = to_miner.send(wire::frame_from(AnyMessageOwned::Mining(
                                     MiningOwned::SubmitSharesSuccess(ok),
                                 )));
+                                continue;
+                            }
+                            // Without the pool the share goes nowhere, and must
+                            // not count as one the pool left unanswered.
+                            if !inner.upstream_alive {
                                 continue;
                             }
                             inner.delivery.submitted(&inner.label);

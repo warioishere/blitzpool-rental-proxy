@@ -70,9 +70,13 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/sellers/{worker}/rentable", post(set_rentable))
         .route("/api/sellers/{worker}/history", get(get_seller_history))
-        .route("/api/orders", get(list_orders).post(create_order))
+        .route("/api/orders", get(list_orders))
         .route("/api/orders/{id}", get(get_order).delete(cancel_order))
         .route("/api/orders/{id}/pools", put(set_order_pools))
+        .route_layer(middleware::from_fn(run_to_end))
+        // Not run to its end while it probes: a caller that is gone by then
+        // knows of no rental, and the rig would work for nobody's bill.
+        .route("/api/orders", post(create_order))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer,
@@ -112,6 +116,20 @@ async fn require_bearer(
             StatusCode::UNAUTHORIZED,
             "missing or invalid bearer token".into(),
         ))
+    }
+}
+
+/// Run a request to its end even when the client hangs up. The server drops the
+/// future of such a request at its next await, which between storing a change
+/// and reconnecting the miners would leave them on the old pool, and inside a
+/// flush would lose accepted shares.
+async fn run_to_end(req: axum::extract::Request, next: Next) -> axum::response::Response {
+    match tokio::spawn(next.run(req)).await {
+        Ok(resp) => resp,
+        Err(e) => {
+            tracing::error!(error = %e, "API request failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }
 
@@ -201,12 +219,13 @@ async fn get_seller_history(
         .sellers
         .get(&worker)
         .await
+        .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "rig not found".to_string()))?;
     let days = q.days.unwrap_or(7).clamp(1, 7);
     let now = now_ms();
     let since = now - days * 86_400_000;
 
-    let samples = s.hashrate.since(&worker, since).await;
+    let samples = s.hashrate.since(&worker, since).await.map_err(db_error)?;
 
     let rentals: Vec<Value> = s
         .orders
@@ -292,7 +311,8 @@ async fn list_sellers(
     let sellers = match q.seller.as_deref() {
         Some(addr) if !addr.is_empty() => s.sellers.list_for_seller(addr).await,
         _ => s.sellers.list().await,
-    };
+    }
+    .map_err(db_error)?;
     let live: HashMap<String, f64> = s
         .registry
         .snapshot()
@@ -580,7 +600,7 @@ async fn create_order(
     }
     // A registered rig that's toggled off can't be rented; and a rig with a
     // max-duration cap rejects open-ended or too-long rentals.
-    if let Some(rig) = s.sellers.get(&req.worker).await {
+    if let Some(rig) = s.sellers.get(&req.worker).await.map_err(db_error)? {
         if !rig.rentable {
             return Err((
                 StatusCode::CONFLICT,
@@ -622,33 +642,36 @@ async fn create_order(
     // The buyer's pools must take this rig's work before the order exists:
     // the marketplace takes the first payment only after this returns.
     probe(&s, &target, fallback.as_ref(), &req.worker).await?;
-    let order = match s
-        .orders
-        .create(
-            req.worker.clone(),
-            target.clone(),
-            fallback,
-            req.until_ms,
-            req.price_per_th_day,
-            req.budget,
-        )
-        .await
-    {
-        Ok(o) => o,
+    // From here on it runs to its end: a stored order needs its miners moved.
+    let (order, reconnected) = tokio::spawn(async move {
+        let order = s
+            .orders
+            .create(
+                req.worker.clone(),
+                target,
+                fallback,
+                req.until_ms,
+                req.price_per_th_day,
+                req.budget,
+            )
+            .await?;
+        // Reconnect every connected miner of the rig; each lands on the new
+        // rental's buyer pool (failover handled at the connect path). Billing
+        // is pay-as-you-hash on measured delivered work, so a miner that
+        // doesn't come back simply delivers less.
+        let reconnected = s.registry.force_reconnect_all(&req.worker).await;
+        Ok((order, reconnected))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| match e {
         // The DB's one-active-per-worker guard fired — a concurrent request won
         // the race between the check above and this insert.
-        Err(crate::orders::CreateOrderError::AlreadyActive) => {
-            return Err((StatusCode::CONFLICT, "rig is already rented".to_string()).into());
+        crate::orders::CreateOrderError::AlreadyActive => {
+            (StatusCode::CONFLICT, "rig is already rented".to_string())
         }
-        Err(crate::orders::CreateOrderError::Db(e)) => {
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into());
-        }
-    };
-    // Reconnect every connected miner of the rig; each lands on the new rental's
-    // buyer pool (failover handled at the connect path). Billing is
-    // pay-as-you-hash on measured delivered work, so a miner that doesn't come
-    // back simply delivers less.
-    let reconnected = s.registry.force_reconnect_all(&req.worker).await;
+        crate::orders::CreateOrderError::Db(e) => db_error(e),
+    })?;
     Ok(Json(json!({
         "ok": true,
         "order": order_json(&order),
@@ -712,7 +735,10 @@ async fn set_order_pools(
 
 /// Cancel an order; if the worker is connected, revert it to its default pool.
 /// An order that is over already stays as it ended, and its worker, which may
-/// be serving another rental by now, is left alone.
+/// be serving another rental by now, is left alone. Answers with the order as
+/// booked so far, `cost` included, and with an error when accepted work could
+/// not be booked: asked again, it answers with the figure. Shares the pool
+/// answers after that are still added to the order.
 async fn cancel_order(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -720,10 +746,25 @@ async fn cancel_order(
     let cancelled = s.orders.cancel(&id).await.map_err(db_error)?;
     let reconnected = match cancelled {
         Some(order) => s.registry.force_reconnect_all(&order.worker).await,
-        None if s.orders.get(&id).await.map_err(db_error)?.is_some() => 0,
-        None => return Err((StatusCode::NOT_FOUND, "order not found".to_string())),
+        None => 0,
     };
-    Ok(Json(json!({"ok": true, "reconnected": reconnected})))
+    if !s.orders.flush().await {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cancelled, but its accepted work is not booked yet; ask again".to_string(),
+        ));
+    }
+    let order = s
+        .orders
+        .get(&id)
+        .await
+        .map_err(db_error)?
+        .ok_or((StatusCode::NOT_FOUND, "order not found".to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "order": order_json(&order),
+        "reconnected": reconnected,
+    })))
 }
 
 #[cfg(test)]
@@ -877,6 +918,142 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn unreadable_rigs_are_a_500_and_neither_missing_nor_free_to_rent() {
+        let pool = crate::db::test_pool().await;
+        let rigs = crate::db::test_pool().await;
+        let app = router(AppState {
+            registry: Registry::new(),
+            sellers: SellerStore::new(rigs.clone()),
+            orders: OrderStore::new(pool.clone()),
+            hashrate: HashrateStore::new(pool),
+            api_token: TOKEN.into(),
+            chain: None,
+            sv2_rigs: Default::default(),
+        });
+        rigs.close().await;
+        let get = |uri: &str| {
+            Request::get(uri)
+                .header("authorization", BEARER)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let rent = Request::post("/api/orders")
+            .header("content-type", "application/json")
+            .header("authorization", BEARER)
+            .body(Body::from(
+                r#"{"worker":"bc1qA.rig1","url":"p:3333","user":"b"}"#,
+            ))
+            .unwrap();
+        for req in [
+            get("/api/sellers"),
+            get("/api/sellers?seller=bc1qA"),
+            get("/api/sellers/bc1qA.rig1/history"),
+            rent,
+        ] {
+            let what = format!("{} {}", req.method(), req.uri());
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_order_answers_with_its_final_cost() {
+        let (app, orders) = app_with_orders().await;
+        let order = orders
+            .create("bc1qA.rig1".into(), buyer_target(), None, 0, 2.0, 0.0)
+            .await
+            .unwrap();
+        // Accepted, and still in the buffer when the order is cancelled.
+        orders.add_work(&order.id, 1e9, 3);
+        // Cancelled once more, it is over already and answers the same.
+        for _ in 0..2 {
+            let req = Request::delete(format!("/api/orders/{}", order.id))
+                .header("authorization", BEARER)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v = body_json(resp).await;
+            assert_eq!(v["order"]["status"], "cancelled");
+            assert_eq!(v["order"]["accepted_shares"], 3);
+            assert!(v["order"]["cost"].as_f64().unwrap() > 0.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cost_that_could_not_be_booked_is_no_answer() {
+        let pool = crate::db::test_pool().await;
+        let orders = OrderStore::new(pool.clone());
+        let app = router(AppState {
+            registry: Registry::new(),
+            sellers: SellerStore::new(pool.clone()),
+            orders: orders.clone(),
+            hashrate: HashrateStore::new(pool.clone()),
+            api_token: TOKEN.into(),
+            chain: None,
+            sv2_rigs: Default::default(),
+        });
+        let order = orders
+            .create("bc1qA.rig1".into(), buyer_target(), None, 0, 2.0, 0.0)
+            .await
+            .unwrap();
+        orders.add_work(&order.id, 1e9, 3);
+        sqlx::raw_sql(
+            "CREATE TRIGGER full BEFORE UPDATE OF delivered_work ON orders \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let delete = || {
+            Request::delete(format!("/api/orders/{}", order.id))
+                .header("authorization", BEARER)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let resp = app.clone().oneshot(delete()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        // Asked again once the database takes writes, the work is there.
+        sqlx::raw_sql("DROP TRIGGER full")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let resp = app.oneshot(delete()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["order"]["accepted_shares"], 3);
+    }
+
+    #[tokio::test]
+    async fn a_request_runs_to_its_end_when_the_client_goes_away() {
+        use crate::probe::tests::{sv1_pool, Sv1Pool};
+        let (app, orders) = app_with_orders().await;
+        let order = orders
+            .create("bc1qA.rig1".into(), buyer_target(), None, 0, 2.0, 9.0)
+            .await
+            .unwrap();
+        let live = sv1_pool(Sv1Pool::Job {
+            height: 2,
+            prev: [0; 32],
+        })
+        .await;
+        let body = format!(r#"{{"url":"{}","user":"b2"}}"#, live.url);
+        // The server drops the request's future when the client hangs up: here
+        // after its first poll.
+        tokio::select! {
+            biased;
+            _ = app.oneshot(put_pools(&order.id, body)) => panic!("answered at once"),
+            _ = std::future::ready(()) => {}
+        }
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if orders.get(&order.id).await.unwrap().unwrap().target.url == live.url {
+                return;
+            }
+        }
+        panic!("the pools were not replaced");
     }
 
     #[tokio::test]

@@ -152,7 +152,7 @@ async fn sv1_first_job(
     deadline: Instant,
 ) -> Result<PoolJob, PoolRefusal> {
     let handshake = tokio::time::timeout(
-        left(deadline, translate::UPSTREAM_PROBE_TIMEOUT),
+        left(deadline, POOL_TIMEOUT),
         sv1::connect_pool(target, Some(identity), None),
     )
     .await;
@@ -193,6 +193,12 @@ async fn sv1_first_job(
             if let Some(n) = translate::notify_from_line(&line) {
                 return Ok(n);
             }
+            if let Some(why) = sv1::RpcMessage::parse(&line)
+                .ok()
+                .and_then(|m| m.ends_upstream())
+            {
+                return Err(why.to_string());
+            }
         }
     };
     match tokio::time::timeout(left(deadline, JOB_WAIT), wait).await {
@@ -214,8 +220,15 @@ async fn sv2_first_job(
     let mut frames = Vec::new();
     let spec = crate::proto::relay::translate_open_spec();
     let open = tokio::time::timeout(
-        left(deadline, translate::UPSTREAM_PROBE_TIMEOUT),
-        open_on(&mut read, &mut write, &spec, identity, &mut frames),
+        left(deadline, POOL_TIMEOUT),
+        open_on(
+            &mut read,
+            &mut write,
+            &spec,
+            spec.request_id(),
+            identity,
+            &mut frames,
+        ),
     )
     .await;
     match open {
@@ -380,6 +393,8 @@ pub(crate) mod tests {
         /// Like `Silent`, accepting every share: difficulty 5000 right after
         /// the subscribe reply, "512" (a string) after each share.
         Retargets,
+        /// Like `Silent`, sending this line some time after the login.
+        Says(&'static str),
         /// Like `Job`, for a login as `worker` only; refuse any other.
         JobFor {
             worker: String,
@@ -446,6 +461,14 @@ pub(crate) mod tests {
                         Some("mining.authorize") => match &mode {
                             Sv1Pool::JobFor { worker, .. } if req["params"][0] != json!(worker) => json!({"id": id, "result": false, "error": [24, "Unauthorized worker", null]}).to_string(),
                             Sv1Pool::Refuse => json!({"id": id, "result": false, "error": [24, "Unauthorized worker", null]}).to_string(),
+                            Sv1Pool::Says(line) => {
+                                let ok = json!({"id": id, "result": true, "error": null});
+                                if w.write_all(format!("{ok}\n").as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                line.to_string()
+                            }
                             Sv1Pool::Silent | Sv1Pool::Idle { .. } | Sv1Pool::Retargets => json!({"id": id, "result": true, "error": null}).to_string(),
                             Sv1Pool::Job { height, prev } | Sv1Pool::JobFor { height, prev, .. } => {
                                 let h = height.to_le_bytes();
@@ -541,6 +564,22 @@ pub(crate) mod tests {
     fn block1_hash() -> [u8; 32] {
         let header: Header = deserialize_hex(BLOCK1_HEADER).unwrap();
         header.block_hash().to_byte_array()
+    }
+
+    #[tokio::test]
+    async fn a_pool_that_sends_the_miner_elsewhere_is_refused() {
+        let pool = sv1_pool(Sv1Pool::Says(
+            r#"{"id":null,"method":"client.reconnect","params":["elsewhere.example",3333,0]}"#,
+        ))
+        .await;
+        let started = Instant::now();
+        let refusal = probe_pool(&pool, "w", None).await.unwrap_err();
+        assert!(
+            refusal.detail.contains("client.reconnect"),
+            "{}",
+            refusal.detail
+        );
+        assert!(started.elapsed() < JOB_WAIT);
     }
 
     #[tokio::test]

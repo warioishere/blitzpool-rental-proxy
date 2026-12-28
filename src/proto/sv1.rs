@@ -10,14 +10,16 @@
 //! [`connect_pool`] is the one SV1 pool handshake, used by the SV1 relay
 //! (passthrough) and by the SV2 relay (an SV1 pool behind an SV2 miner).
 
-use anyhow::Context;
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 
-use crate::proto::translate::VERSION_ROLLING_MASK;
+use crate::proto::translate::{self, UPSTREAM_PROBE_TIMEOUT, VERSION_ROLLING_MASK};
+use crate::proto::LOGIN_TIMEOUT;
 use crate::session::UpstreamTarget;
 
 /// One JSON-RPC line on the wire (request or response).
@@ -54,6 +56,20 @@ impl RpcMessage {
             self.error.as_ref().unwrap_or(&Value::Null)
         ))
         .into())
+    }
+
+    /// Why a pool line means the pool is done with this connection, if it does.
+    /// Such a line never reaches the miner: a `client.reconnect` would send it
+    /// past the proxy to a host the pool names, and at a difficulty that is not
+    /// positive every accepted share is billed at nothing.
+    pub fn ends_upstream(&self) -> Option<&'static str> {
+        match self.method.as_deref()? {
+            "client.reconnect" => Some("the pool sent client.reconnect"),
+            "mining.set_difficulty" => translate::set_difficulty_from_line(&self.to_line())
+                .filter(|d| *d <= 0.0)
+                .map(|_| "the pool set a difficulty that is not positive"),
+            _ => None,
+        }
     }
 
     /// The pool's words for a refused request: the message of a
@@ -195,10 +211,25 @@ pub async fn connect_pool(
     authorize_as: Option<&str>,
     configure: Option<&RpcMessage>,
 ) -> anyhow::Result<PoolConn> {
-    let tcp = TcpStream::connect(&target.url)
-        .await
-        .with_context(|| format!("connect sv1 upstream {}", target.url))?;
-    let _ = tcp.set_nodelay(true);
+    let tcp = super::connect_tcp(&target.url).await?;
+    handshake_over(tcp, target, authorize_as, configure).await
+}
+
+/// The pool gave no SV1 answer to the first request, so it may speak SV2. Any
+/// other handshake error is an SV1 pool failing.
+#[derive(Debug, thiserror::Error)]
+#[error("no Stratum V1 answer: {0}")]
+pub struct NotSv1(String);
+
+/// The handshake of [`connect_pool`] on an open socket. The first answer shows
+/// whether the pool speaks SV1 ([`NotSv1`]) and is due within the probe time;
+/// every later one gets [`LOGIN_TIMEOUT`].
+pub async fn handshake_over(
+    tcp: TcpStream,
+    target: &UpstreamTarget,
+    authorize_as: Option<&str>,
+    configure: Option<&RpcMessage>,
+) -> anyhow::Result<PoolConn> {
     let (r, mut write) = tcp.into_split();
     let mut read = BufReader::new(r);
     let mut prelude: Vec<String> = Vec::new();
@@ -206,7 +237,7 @@ pub async fn connect_pool(
     let version_mask = match configure {
         Some(cfg) => {
             write.write_all(cfg.to_line().as_bytes()).await?;
-            read_response(&mut read, &mut prelude)
+            first_response(&mut read, &mut prelude)
                 .await?
                 .granted_version_mask()
         }
@@ -215,7 +246,10 @@ pub async fn connect_pool(
 
     let sub = RpcMessage::request(json!(2), "mining.subscribe", json!(["bp-proxy"]));
     write.write_all(sub.to_line().as_bytes()).await?;
-    let sub_resp = read_response(&mut read, &mut prelude).await?;
+    let sub_resp = match configure {
+        Some(_) => read_response(&mut read, &mut prelude, LOGIN_TIMEOUT).await?,
+        None => first_response(&mut read, &mut prelude).await?,
+    };
     let (extranonce1, extranonce2_size) =
         parse_subscribe_result(&sub_resp).ok_or_else(|| anyhow::anyhow!("bad subscribe result"))?;
 
@@ -226,7 +260,7 @@ pub async fn connect_pool(
             json!([worker, target.password]),
         );
         write.write_all(auth.to_line().as_bytes()).await?;
-        read_response(&mut read, &mut prelude)
+        read_response(&mut read, &mut prelude, LOGIN_TIMEOUT)
             .await?
             .check_authorized()?;
     }
@@ -241,9 +275,29 @@ pub async fn connect_pool(
     })
 }
 
-/// Read lines until a *response* (has `result`/`error`, no `method`). Any
-/// notifications that interleave the handshake are pushed to `prelude`.
-pub(crate) async fn read_response(
+/// Read lines until a *response* (has `result`/`error`, no `method`), for at
+/// most `limit`. Any notifications that interleave the handshake are pushed to
+/// `prelude`.
+async fn read_response(
+    reader: &mut BufReader<OwnedReadHalf>,
+    prelude: &mut Vec<String>,
+    limit: Duration,
+) -> anyhow::Result<RpcMessage> {
+    tokio::time::timeout(limit, next_response(reader, prelude))
+        .await
+        .map_err(|_| anyhow::anyhow!("the pool did not answer within {limit:?}"))?
+}
+
+async fn first_response(
+    reader: &mut BufReader<OwnedReadHalf>,
+    prelude: &mut Vec<String>,
+) -> anyhow::Result<RpcMessage> {
+    read_response(reader, prelude, UPSTREAM_PROBE_TIMEOUT)
+        .await
+        .map_err(|e| NotSv1(format!("{e:#}")).into())
+}
+
+async fn next_response(
     reader: &mut BufReader<OwnedReadHalf>,
     prelude: &mut Vec<String>,
 ) -> anyhow::Result<RpcMessage> {
@@ -260,6 +314,9 @@ pub(crate) async fn read_response(
         if let Ok(msg) = RpcMessage::parse(trimmed) {
             if msg.method.is_none() {
                 return Ok(msg);
+            }
+            if let Some(why) = msg.ends_upstream() {
+                anyhow::bail!("{why}");
             }
             // Keep the newline: these lines are written to the miner verbatim,
             // and stratum is newline-delimited. Without it a notification glues
@@ -355,7 +412,9 @@ mod tests {
         let (r, _w) = stream.into_split();
         let mut reader = BufReader::new(r);
         let mut prelude: Vec<String> = Vec::new();
-        let resp = read_response(&mut reader, &mut prelude).await.unwrap();
+        let resp = read_response(&mut reader, &mut prelude, LOGIN_TIMEOUT)
+            .await
+            .unwrap();
 
         assert!(resp.method.is_none(), "returned message is the response");
         assert_eq!(resp.result, Some(json!(true)));

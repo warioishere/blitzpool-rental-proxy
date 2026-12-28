@@ -13,6 +13,8 @@ use serde::Serialize;
 use sqlx::SqlitePool;
 use tokio::task::JoinHandle;
 
+use tracing::warn;
+
 use crate::orders::now_ms;
 use crate::registry::Registry;
 use crate::store::SellerStore;
@@ -47,7 +49,7 @@ impl HashrateStore {
     /// erroring on the primary key.
     pub async fn record(&self, worker: &str, slot_ms: i64, hashrate_ths: f64, online: bool) {
         let online_i = online as i64;
-        let _ = sqlx::query!(
+        let res = sqlx::query!(
             "INSERT INTO rig_hashrate_samples (worker, slot_ms, hashrate_ths, online) \
              VALUES (?, ?, ?, ?) \
              ON CONFLICT(worker, slot_ms) DO UPDATE SET \
@@ -59,11 +61,14 @@ impl HashrateStore {
         )
         .execute(&self.pool)
         .await;
+        if let Err(e) = res {
+            warn!(worker, error = %e, "storing a hashrate slot failed");
+        }
     }
 
     /// Slots for a worker at or after `since_ms`, oldest first.
-    pub async fn since(&self, worker: &str, since_ms: i64) -> Vec<Sample> {
-        sqlx::query!(
+    pub async fn since(&self, worker: &str, since_ms: i64) -> sqlx::Result<Vec<Sample>> {
+        let rows = sqlx::query!(
             "SELECT slot_ms, hashrate_ths, online FROM rig_hashrate_samples \
              WHERE worker = ? AND slot_ms >= ? ORDER BY slot_ms ASC",
             worker,
@@ -71,24 +76,28 @@ impl HashrateStore {
         )
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| Sample {
-            slot_ms: r.slot_ms,
-            hashrate_ths: r.hashrate_ths,
-            online: r.online != 0,
-        })
-        .collect()
+        .inspect_err(|e| warn!(worker, error = %e, "reading hashrate slots failed"))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| Sample {
+                slot_ms: r.slot_ms,
+                hashrate_ths: r.hashrate_ths,
+                online: r.online != 0,
+            })
+            .collect())
     }
 
     /// Delete slots older than the retention window.
     pub async fn prune(&self, older_than_ms: i64) {
-        let _ = sqlx::query!(
+        let res = sqlx::query!(
             "DELETE FROM rig_hashrate_samples WHERE slot_ms < ?",
             older_than_ms
         )
         .execute(&self.pool)
         .await;
+        if let Err(e) = res {
+            warn!(error = %e, "pruning hashrate slots failed");
+        }
     }
 }
 
@@ -111,7 +120,12 @@ pub fn spawn_sampler(
             tick.tick().await;
             let now = now_ms();
             let slot_ms = (now / SLOT_MS) * SLOT_MS;
-            for worker in sellers.list().await.into_keys() {
+            let rigs = match sellers.list().await {
+                Ok(rigs) => rigs,
+                // Logged by the store. No slot is better than a false "offline".
+                Err(_) => continue,
+            };
+            for worker in rigs.into_keys() {
                 // A rig with no connected session, or 0 H/s, counts as offline.
                 let (ths, online) = match registry.aggregated_status(&worker).await {
                     Some(st) if st.hashrate_hs > 0.0 => (st.hashrate_hs / HS_PER_THS, true),
@@ -137,7 +151,7 @@ mod tests {
         // Re-recording the same (worker, slot) overwrites, not errors on the PK.
         hs.record("rigA", 1_000_000, 120.0, true).await;
 
-        let a = hs.since("rigA", 0).await;
+        let a = hs.since("rigA", 0).await.unwrap();
         assert_eq!(a.len(), 2, "rigB is a different worker");
         assert_eq!(a[0].slot_ms, 1_000_000);
         assert!(
@@ -149,13 +163,13 @@ mod tests {
         assert!(!a[1].online, "0 h/s slot is offline");
 
         // `since` filters older slots out.
-        let recent = hs.since("rigA", 1_500_000).await;
+        let recent = hs.since("rigA", 1_500_000).await.unwrap();
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].slot_ms, 1_600_000);
 
         // Pruning drops slots strictly older than the cutoff.
         hs.prune(1_500_000).await;
-        let after = hs.since("rigA", 0).await;
+        let after = hs.since("rigA", 0).await.unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].slot_ms, 1_600_000);
     }

@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
+
 use tracing::warn;
 
 use crate::session::UpstreamTarget;
@@ -57,12 +58,16 @@ pub struct SellerStore {
     pool: SqlitePool,
 }
 
+fn log_read_error(e: &sqlx::Error) {
+    warn!(error = %e, "reading rigs failed");
+}
+
 impl SellerStore {
     pub fn new(pool: SqlitePool) -> Arc<Self> {
         Arc::new(Self { pool })
     }
 
-    pub async fn get(&self, worker: &str) -> Option<Rig> {
+    pub async fn get(&self, worker: &str) -> sqlx::Result<Option<Rig>> {
         let row = sqlx::query_as!(
             RigRow,
             "SELECT worker, pool_url, pool_user, pool_password, pool_authority, advertised_ths, \
@@ -72,19 +77,14 @@ impl SellerStore {
             worker
         )
         .fetch_optional(&self.pool)
-        .await;
-        match row {
-            Ok(r) => r.map(|r| r.into_rig().1),
-            Err(e) => {
-                warn!(worker, error = %e, "rig lookup failed");
-                None
-            }
-        }
+        .await
+        .inspect_err(log_read_error)?;
+        Ok(row.map(|r| r.into_rig().1))
     }
 
     /// The rig's idle/default pool (what the relay routes to when not rented).
-    pub async fn default_pool(&self, worker: &str) -> Option<UpstreamTarget> {
-        self.get(worker).await.map(|r| r.default_pool)
+    pub async fn default_pool(&self, worker: &str) -> sqlx::Result<Option<UpstreamTarget>> {
+        Ok(self.get(worker).await?.map(|r| r.default_pool))
     }
 
     pub async fn set(&self, worker: String, rig: Rig) -> sqlx::Result<()> {
@@ -139,8 +139,8 @@ impl SellerStore {
         Ok(res.rows_affected() > 0)
     }
 
-    pub async fn list(&self) -> HashMap<String, Rig> {
-        sqlx::query_as!(
+    pub async fn list(&self) -> sqlx::Result<HashMap<String, Rig>> {
+        let rows = sqlx::query_as!(
             RigRow,
             "SELECT worker, pool_url, pool_user, pool_password, pool_authority, advertised_ths, \
              price_per_th_day, price_min_per_th_day, price_max_per_th_day, payout_address, rentable, \
@@ -148,18 +148,16 @@ impl SellerStore {
         )
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(RigRow::into_rig)
-        .collect()
+        .inspect_err(log_read_error)?;
+        Ok(rows.into_iter().map(RigRow::into_rig).collect())
     }
 
     /// All rigs belonging to a seller: the worker exactly equals `address`, or
     /// it starts with `address.` (the `<address>.<rig-label>` convention). Used
     /// by the seller dashboard to list that seller's own rigs.
-    pub async fn list_for_seller(&self, address: &str) -> HashMap<String, Rig> {
+    pub async fn list_for_seller(&self, address: &str) -> sqlx::Result<HashMap<String, Rig>> {
         let prefix = format!("{address}.%");
-        sqlx::query_as!(
+        let rows = sqlx::query_as!(
             RigRow,
             "SELECT worker, pool_url, pool_user, pool_password, pool_authority, advertised_ths, \
              price_per_th_day, price_min_per_th_day, price_max_per_th_day, payout_address, rentable, \
@@ -170,10 +168,8 @@ impl SellerStore {
         )
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(RigRow::into_rig)
-        .collect()
+        .inspect_err(log_read_error)?;
+        Ok(rows.into_iter().map(RigRow::into_rig).collect())
     }
 }
 
@@ -241,27 +237,30 @@ mod tests {
     #[tokio::test]
     async fn set_get_remove() {
         let store = SellerStore::new(crate::db::test_pool().await);
-        assert!(store.get("w1").await.is_none());
+        assert!(store.get("w1").await.unwrap().is_none());
         store.set("w1".into(), rig("poolA:3333")).await.unwrap();
-        let got = store.get("w1").await.unwrap();
+        let got = store.get("w1").await.unwrap().unwrap();
         assert_eq!(got.default_pool.url, "poolA:3333");
         assert_eq!(got.advertised_ths, 220.0);
         assert!(got.rentable, "freshly set rig is rentable");
-        assert_eq!(store.default_pool("w1").await.unwrap().url, "poolA:3333");
+        assert_eq!(
+            store.default_pool("w1").await.unwrap().unwrap().url,
+            "poolA:3333"
+        );
         assert!(store.remove("w1").await.unwrap());
         assert!(!store.remove("w1").await.unwrap());
-        assert!(store.get("w1").await.is_none());
+        assert!(store.get("w1").await.unwrap().is_none());
     }
 
     #[tokio::test]
     async fn rentable_toggle() {
         let store = SellerStore::new(crate::db::test_pool().await);
         store.set("w9".into(), rig("poolA:3333")).await.unwrap();
-        assert!(store.get("w9").await.unwrap().rentable);
+        assert!(store.get("w9").await.unwrap().unwrap().rentable);
         assert!(store.set_rentable("w9", false).await.unwrap());
-        assert!(!store.get("w9").await.unwrap().rentable);
+        assert!(!store.get("w9").await.unwrap().unwrap().rentable);
         assert!(store.set_rentable("w9", true).await.unwrap());
-        assert!(store.get("w9").await.unwrap().rentable);
+        assert!(store.get("w9").await.unwrap().unwrap().rentable);
         // Unknown rig → no row updated.
         assert!(!store.set_rentable("ghost", false).await.unwrap());
     }
@@ -273,7 +272,7 @@ mod tests {
         store.set("bc1qA.rig1".into(), rig("p:1")).await.unwrap();
         store.set("bc1qA.rig2".into(), rig("p:1")).await.unwrap();
         store.set("bc1qB.rig1".into(), rig("p:1")).await.unwrap();
-        let mine = store.list_for_seller("bc1qA").await;
+        let mine = store.list_for_seller("bc1qA").await.unwrap();
         assert_eq!(mine.len(), 3, "bare address + its dotted rigs");
         assert!(mine.contains_key("bc1qA"));
         assert!(mine.contains_key("bc1qA.rig1"));
@@ -287,9 +286,9 @@ mod tests {
         let mut updated = rig("poolC:3333");
         updated.price_per_th_day = 0.09;
         store.set("w2".into(), updated).await.unwrap();
-        let got = store.get("w2").await.unwrap();
+        let got = store.get("w2").await.unwrap().unwrap();
         assert_eq!(got.default_pool.url, "poolC:3333");
         assert_eq!(got.price_per_th_day, 0.09);
-        assert_eq!(store.list().await.len(), 1);
+        assert_eq!(store.list().await.unwrap().len(), 1);
     }
 }

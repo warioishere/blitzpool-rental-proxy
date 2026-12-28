@@ -391,6 +391,9 @@ fn log_read_error(e: &sqlx::Error) {
 
 pub struct OrderStore {
     pool: SqlitePool,
+    /// Held for a whole [`OrderStore::flush`]: one that finds the buffer empty
+    /// must still wait until what another took out of it is in the database.
+    flushing: tokio::sync::Mutex<()>,
     /// Measured work / share counts buffered per order, flushed to the DB
     /// periodically by [`OrderStore::flush`] (one UPDATE per order) instead of
     /// one write per share. The expiry task flushes every tick before checking
@@ -409,6 +412,7 @@ impl OrderStore {
     pub fn new(pool: SqlitePool) -> Arc<Self> {
         Arc::new(Self {
             pool,
+            flushing: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
             health: Mutex::new(HashMap::new()),
             last_share: Mutex::new(HashMap::new()),
@@ -599,9 +603,7 @@ impl OrderStore {
 
     /// Start the pool rules over for an active order from its share counts as
     /// they stand: the rules leave out what it has accepted and submitted so
-    /// far. Returns the order. Buffered accounting is
-    /// written first; shares a flush already under way is still writing are
-    /// not in the counts read here.
+    /// far. Returns the order. Buffered accounting is written first.
     pub async fn restart_pool_rules(&self, id: &str) -> Result<Option<Order>, sqlx::Error> {
         self.flush().await;
         let Some(order) = self.get(id).await? else {
@@ -670,14 +672,18 @@ impl OrderStore {
     /// the per-share deltas accumulated since the last flush. A no-op if nothing
     /// is buffered. Never holds the buffer lock across the DB await. What could
     /// not be written goes back into the buffer for the next flush.
-    pub async fn flush(&self) {
+    ///
+    /// Returns whether all work buffered before the call is in the database.
+    pub async fn flush(&self) -> bool {
+        let _flushing = self.flushing.lock().await;
         let drained: Vec<(String, WorkDelta)> = {
             let mut p = self.pending.lock().unwrap();
             if p.is_empty() {
-                return;
+                return true;
             }
             std::mem::take(&mut *p).into_iter().collect()
         };
+        let mut booked = true;
         for (id, d) in drained {
             let accepted = d.accepted as i64;
             let submitted = d.submitted as i64;
@@ -693,6 +699,7 @@ impl OrderStore {
             .execute(&self.pool)
             .await;
             if let Err(e) = res {
+                booked = false;
                 warn!(order = %id, error = %e, "booking delivered work failed; retrying at the next flush");
                 let mut p = self.pending.lock().unwrap();
                 let back = p.entry(id).or_default();
@@ -701,6 +708,7 @@ impl OrderStore {
                 back.submitted += d.submitted;
             }
         }
+        booked
     }
 
     /// Cancel an active order; returns it (status updated) so the caller can
@@ -859,6 +867,31 @@ mod tests {
             store.get(&o.id).await.unwrap().unwrap().last_share_ms,
             Some(2_000)
         );
+    }
+
+    #[tokio::test]
+    async fn a_flush_waits_for_the_one_already_writing() {
+        let pool = crate::db::test_pool().await;
+        let store = OrderStore::new(pool.clone());
+        let o = store
+            .create("w".into(), target(), None, 0, 1.0, 0.0)
+            .await
+            .unwrap();
+        store.add_work(&o.id, 5.0, 1);
+        // The in-memory database has one connection: held here, it keeps the
+        // first flush writing.
+        let busy = pool.acquire().await.unwrap();
+        let first = tokio::spawn({
+            let store = store.clone();
+            async move { store.flush().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let second = tokio::time::timeout(Duration::from_millis(100), store.flush()).await;
+        assert!(second.is_err(), "the work is not in the database yet");
+        drop(busy);
+        store.flush().await;
+        assert_eq!(store.get(&o.id).await.unwrap().unwrap().accepted_shares, 1);
+        first.await.unwrap();
     }
 
     #[tokio::test]

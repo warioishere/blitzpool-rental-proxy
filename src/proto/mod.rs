@@ -11,6 +11,10 @@
 //! - [`detect`]: first-byte SV1/SV2 classification of the shared listen port.
 
 use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use tokio::net::TcpStream;
 
 use crate::orders::OrderStore;
 use crate::registry::Registry;
@@ -30,6 +34,38 @@ pub mod translate;
 #[derive(Debug, thiserror::Error)]
 #[error("pool refused the login: {0}")]
 pub struct LoginRefused(pub String);
+
+/// How long a pool that speaks the protocol may take to answer one login step
+/// (SV1 subscribe or authorize, SV2 channel open). Longer than
+/// [`translate::UPSTREAM_PROBE_TIMEOUT`], which only asks for a sign of the
+/// protocol.
+pub(crate) const LOGIN_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
+/// How long the network path to a pool may be dead before the connection is
+/// given up. Without it a path that drops packets in silence ends no read, and
+/// the miners behind it keep hashing a stale job.
+const DEAD_PATH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Open the TCP connection to a pool. Every pool connection starts here; an
+/// error means the pool is not reachable and says nothing about its protocol.
+pub(crate) async fn connect_tcp(url: &str) -> anyhow::Result<TcpStream> {
+    let tcp = tokio::time::timeout(translate::UPSTREAM_PROBE_TIMEOUT, TcpStream::connect(url))
+        .await
+        .map_err(|_| anyhow::anyhow!("connect upstream {url} timed out"))?
+        .with_context(|| format!("connect upstream {url}"))?;
+    let _ = tcp.set_nodelay(true);
+    let socket = socket2::SockRef::from(&tcp);
+    // Keepalive covers an idle connection, the user timeout one with
+    // unacknowledged shares on it.
+    socket.set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(DEAD_PATH_TIMEOUT / 2)
+            .with_interval(DEAD_PATH_TIMEOUT / 6)
+            .with_retries(3),
+    )?;
+    socket.set_tcp_user_timeout(Some(DEAD_PATH_TIMEOUT))?;
+    Ok(tcp)
+}
 
 /// Shared, protocol-independent state handed to every connection handler.
 #[derive(Clone)]
@@ -53,4 +89,19 @@ pub struct ProxyContext {
     /// Bundle-target SV2 rig per worker, so several same-rig SV2 miners share one
     /// upstream (one group of N channels) instead of one upstream each.
     pub sv2_rigs: Arc<sv2::relay::Sv2RigRegistry>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_pool_connection_gives_up_a_dead_path() {
+        let pool = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = pool.local_addr().unwrap().to_string();
+        let tcp = connect_tcp(&url).await.unwrap();
+        let socket = socket2::SockRef::from(&tcp);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(socket.tcp_user_timeout().unwrap(), Some(DEAD_PATH_TIMEOUT));
+    }
 }

@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use tokio::net::TcpListener;
+use tokio::signal::unix::{signal, SignalKind};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -124,6 +125,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("bind {}", cfg.listen))?;
 
+    let booked = orders.clone();
     let ctx = ProxyContext {
         default_target: cfg.default_upstream.clone(),
         registry,
@@ -132,7 +134,20 @@ async fn main() -> anyhow::Result<()> {
         sv2_rigs,
     };
 
-    accept_loop(listener, ctx).await
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        res = accept_loop(listener, ctx) => res?,
+        _ = terminate.recv() => {}
+        res = tokio::signal::ctrl_c() => res?,
+    }
+    // Accepted work is written every few seconds; a restart must not cost the
+    // sellers what came in since.
+    anyhow::ensure!(
+        booked.flush().await,
+        "stopped with accepted work that could not be booked"
+    );
+    info!("stopped; accepted work is booked");
+    Ok(())
 }
 
 /// Accept seller miners on the one port and tell SV1 from SV2 per connection.

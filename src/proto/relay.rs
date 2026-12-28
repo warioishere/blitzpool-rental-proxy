@@ -375,7 +375,8 @@ impl Session {
 
     /// Process a line from the upstream tagged `generation` and pass it on to
     /// the miner (a stale-upstream line is dropped). Returns `false` when the
-    /// miner is gone.
+    /// upstream is over: the miner is gone, or the line ends it
+    /// ([`RpcMessage::ends_upstream`]).
     async fn on_upstream_msg(&self, generation: u64, msg: RpcMessage) -> bool {
         let mut order_credit: Option<(String, f64)> = None;
         let mut order_reject: Option<(String, String)> = None;
@@ -384,6 +385,10 @@ impl Session {
             let i = &mut *guard;
             if generation != i.active.generation {
                 return true; // stale upstream (already swapped away)
+            }
+            if let Some(reason) = msg.ends_upstream() {
+                warn!(worker = %i.label, upstream = %i.active.target.url, reason, "dropping the upstream");
+                return false;
             }
             match msg.method.as_deref() {
                 Some("mining.set_difficulty") => {
@@ -470,6 +475,9 @@ impl Session {
                     // a stray one (e.g. a retransmit during the extranonce grace).
                     return;
                 }
+                // Without the pool the share goes nowhere, and must not count
+                // as one the pool left unanswered.
+                Some("mining.submit") if !i.upstream_alive => return,
                 Some("mining.submit") => {
                     let diff = i.current_difficulty;
                     let g = i.active.generation;
@@ -612,23 +620,18 @@ async fn connect_raw(
         UpstreamLogin::Worker(worker) => (Some(worker), worker),
         UpstreamLogin::Bootstrap => (None, target.user.as_str()),
     };
+    // An unreachable pool speaks neither protocol: fail, so the caller's
+    // fallback gets its turn.
+    let tcp = crate::proto::connect_tcp(&target.url).await?;
     // Native first: try SV1 (reusing its socket on success); if the pool doesn't
     // answer as SV1, it's an SV2 buyer pool → open an Extended channel + translate.
-    match tokio::time::timeout(
-        translate::UPSTREAM_PROBE_TIMEOUT,
-        sv1::connect_pool(target, sv1_authorize_as, configure),
-    )
-    .await
-    {
-        Ok(Ok(conn)) => Ok(RawUpstream::Sv1(conn)),
-        res => {
-            if let Ok(Err(e)) = &res {
-                debug!(url = %target.url, error = %e, "upstream not SV1; trying SV2 translation");
-            } else if res.is_err() {
-                debug!(url = %target.url, "SV1 connect timed out; trying SV2 translation");
-            }
+    match sv1::handshake_over(tcp, target, sv1_authorize_as, configure).await {
+        Ok(conn) => Ok(RawUpstream::Sv1(conn)),
+        Err(e) if e.is::<sv1::NotSv1>() => {
+            debug!(url = %target.url, error = %e, "upstream not SV1; trying SV2 translation");
             connect_sv2_translate(target, sv2_identity).await
         }
+        Err(e) => Err(e),
     }
 }
 
@@ -637,15 +640,23 @@ async fn connect_sv2_translate(
     target: &UpstreamTarget,
     user_identity: &str,
 ) -> anyhow::Result<RawUpstream> {
-    use crate::proto::sv2::relay::{connect_setup, open_on};
-    let (mut read, mut write) = connect_setup(target).await?;
+    use crate::proto::sv2::relay::{open_on, probe_sv2, ProbeFailure};
+    let (mut read, mut write) = probe_sv2(target).await.map_err(ProbeFailure::into_error)?;
     let spec = translate_open_spec();
     // This is the ONLY channel on a freshly-connected upstream, so no earlier
     // channel exists whose job/prev-hash could arrive before this success —
     // anything buffered here really is unexpected, unlike in the multi-channel
     // re-open loop. Say so instead of dropping it in silence.
     let mut unexpected = Vec::new();
-    let info = open_on(&mut read, &mut write, &spec, user_identity, &mut unexpected).await?;
+    let info = open_on(
+        &mut read,
+        &mut write,
+        &spec,
+        spec.request_id(),
+        user_identity,
+        &mut unexpected,
+    )
+    .await?;
     if !unexpected.is_empty() {
         warn!(
             frames = unexpected.len(),
@@ -1399,8 +1410,13 @@ pub async fn handle_seller_miner(
                             warn!(%peer, worker = %w, "refused a second worker on one connection");
                             continue;
                         }
+                        if authorized.is_some() {
+                            let reply = RpcMessage::response(msg.id.clone(), json!(true));
+                            let _ = to_miner.send(reply.to_line());
+                            continue;
+                        }
                         let order = orders.active_for_worker(&w, crate::orders::now_ms()).await?;
-                        let rig = sellers.default_pool(&w).await;
+                        let rig = sellers.default_pool(&w).await?;
                         if order.is_none() && rig.is_none() {
                             let reply = RpcMessage::refusal(
                                 msg.id.clone(),
@@ -1433,7 +1449,7 @@ pub async fn handle_seller_miner(
                         // the sessions registered then, not this one; one stored
                         // from here on reaches it through its reconnect signal.
                         let order = orders.active_for_worker(&w, crate::orders::now_ms()).await?;
-                        let rig = sellers.default_pool(&w).await;
+                        let rig = sellers.default_pool(&w).await?;
                         // Where this worker should mine: its active rental's
                         // pools, else its seller default pool.
                         let want = match (&order, &rig) {
@@ -1557,6 +1573,10 @@ pub async fn handle_seller_miner(
                                     break;
                                 }
                             }
+                        } else {
+                            // The order or rig that admitted it is gone since.
+                            warn!(worker = %w, "nowhere to mine any more; dropping the miner");
+                            break;
                         }
                     } else {
                         session.on_miner_msg(msg).await;
@@ -1666,7 +1686,7 @@ mod tests {
                 extranonce2_size: 0,
                 translating: false,
                 subscribed: false,
-                upstream_alive: false,
+                upstream_alive: true,
                 logged_in_as: Some(target.user.clone()),
                 gate: None,
             }),
@@ -2237,6 +2257,140 @@ pub(crate) mod sv2_translate_tests {
     #[tokio::test]
     async fn an_sv1_miner_whose_rig_pool_is_the_bootstrap_pool_is_logged_in_as_its_worker() {
         first_job_through_bootstrap("bc1qSELLER").await;
+    }
+
+    /// Log a miner in on a rental whose pool sends `line`, and return every
+    /// line the miner gets until the proxy drops it.
+    async fn lines_until_dropped(line: &'static str) -> Vec<String> {
+        use crate::probe::tests::sv1_pool;
+        let worker = "bc1qSELLER.rig1";
+        let (ctx, _) = sv1_proxy_state(&sv1_pool(Sv1Pool::Silent).await).await;
+        let primary = sv1_pool(Sv1Pool::Says(line)).await;
+        ctx.orders
+            .create(worker.into(), primary, None, 0, 1.0, 0.0)
+            .await
+            .unwrap();
+        let proxy_addr = spawn_sv1_proxy(ctx).await;
+        let mut miner = MockSv1Miner::connect(proxy_addr).await;
+        login_sv1(&mut miner, worker, true).await;
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(Some(l)) = miner.lines.next_line().await {
+                got.push(l);
+            }
+        })
+        .await
+        .expect("the proxy should drop the pool and reconnect the miner");
+        got
+    }
+
+    #[tokio::test]
+    async fn a_pools_client_reconnect_ends_the_upstream_and_never_reaches_the_miner() {
+        let got = lines_until_dropped(
+            r#"{"id":null,"method":"client.reconnect","params":["elsewhere.example",3333,0]}"#,
+        )
+        .await;
+        assert!(!got.iter().any(|l| l.contains("elsewhere")), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pool_setting_difficulty_zero_is_dropped() {
+        lines_until_dropped(r#"{"id":null,"method":"mining.set_difficulty","params":[0]}"#).await;
+    }
+
+    #[tokio::test]
+    async fn a_pool_that_answers_in_sv1_and_refuses_is_not_tried_in_sv2() {
+        for reply in [
+            json!({"id": 2, "result": null, "error": [20, "banned", null]}),
+            json!({"id": 2, "result": [[], "deadbeef", 4], "error": null}),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = UpstreamTarget {
+                url: listener.local_addr().unwrap().to_string(),
+                ..Default::default()
+            };
+            let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = connects.clone();
+            // Answers the subscribe and hangs up.
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut buf = [0u8; 512];
+                    let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                    let _ = sock.write_all(format!("{reply}\n").as_bytes()).await;
+                }
+            });
+            let res = connect_raw(&target, None, UpstreamLogin::Worker("w")).await;
+            assert!(res.is_err());
+            assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_authorize_registers_the_session_once() {
+        use crate::probe::tests::sv1_pool;
+        let worker = "bc1qSELLER.rig1";
+        let pool = sv1_pool(Sv1Pool::Silent).await;
+        let (ctx, _) = sv1_proxy_state(&pool).await;
+        let rig = crate::store::Rig {
+            default_pool: pool,
+            ..Default::default()
+        };
+        ctx.sellers.set(worker.into(), rig).await.unwrap();
+        let registry = ctx.registry.clone();
+        let proxy_addr = spawn_sv1_proxy(ctx).await;
+        let mut miner = MockSv1Miner::connect(proxy_addr).await;
+        login_sv1(&mut miner, worker, true).await;
+        let again = json!({"id": 9, "method": "mining.authorize", "params": [worker, "x"]});
+        miner.send(&again.to_string()).await;
+        assert_eq!(miner.read_response(9).await, json!(true));
+        assert_eq!(registry.get_all(worker).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sv1_shares_sent_while_the_pool_is_gone_are_not_counted_as_submitted() {
+        use crate::probe::tests::sv1_pool;
+        let worker = "bc1qSELLER.rig1";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary = UpstreamTarget {
+            url: listener.local_addr().unwrap().to_string(),
+            user: "b".into(),
+            ..Default::default()
+        };
+        // Takes one login, then is gone for good.
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (r, mut w) = sock.into_split();
+            let mut lines = TokioBufReader::new(r).lines();
+            for result in [json!([[], "deadbeef", 4]), json!(true)] {
+                let line = lines.next_line().await.unwrap().unwrap();
+                let id = RpcMessage::parse(&line).unwrap().id;
+                let reply = RpcMessage::response(id, result).to_line();
+                w.write_all(reply.as_bytes()).await.unwrap();
+            }
+            drop(listener);
+        });
+        let (ctx, _) = sv1_proxy_state(&sv1_pool(Sv1Pool::Silent).await).await;
+        let orders = ctx.orders.clone();
+        let order = orders
+            .create(worker.into(), primary.clone(), None, 0, 1.0, 0.0)
+            .await
+            .unwrap();
+        let registry = ctx.registry.clone();
+        let proxy_addr = spawn_sv1_proxy(ctx).await;
+        let mut miner = MockSv1Miner::connect(proxy_addr).await;
+        login_sv1(&mut miner, worker, true).await;
+        await_rented_on(&registry, worker, &primary.url).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for id in 10..15 {
+            let params = json!([worker, "1", "00000000", "65000000", "00000000"]);
+            let submit = json!({"id": id, "method": "mining.submit", "params": params});
+            miner.send(&submit.to_string()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        orders.flush().await;
+        let stored = orders.get(&order.id).await.unwrap().unwrap();
+        assert_eq!(stored.submitted_shares, 0);
     }
 
     #[tokio::test]
