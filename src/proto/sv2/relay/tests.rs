@@ -953,14 +953,14 @@ async fn delivered_work_is_credited_to_the_rental_order() {
 
     // Work is buffered as the successes are forwarded; flush each poll to
     // drain it to the DB (bounded, so a regression fails instead of hanging).
-    let mut credited = orders.get(&order.id).await.unwrap();
+    let mut credited = orders.get(&order.id).await.unwrap().unwrap();
     for _ in 0..100_000 {
         if credited.accepted_shares >= k {
             break;
         }
         tokio::task::yield_now().await;
         orders.flush().await;
-        credited = orders.get(&order.id).await.unwrap();
+        credited = orders.get(&order.id).await.unwrap().unwrap();
     }
     assert_eq!(
         credited.accepted_shares, k,
@@ -4237,7 +4237,7 @@ async fn a_rig_that_came_back_from_translation_bundles_again() {
     // … and straight back to the SV2 idle pool, as the prod failover did.
     // Cancel first: a still-active order would send the NEXT miner straight to
     // the buyer's pool, so the test would be measuring the wrong upstream.
-    orders.cancel(&order.id).await;
+    orders.cancel(&order.id).await.unwrap();
     rig.revert().await.unwrap();
     let (re_cid, re_prefix) =
         tokio::time::timeout(Duration::from_secs(15), m1.read_until_set_extranonce())
@@ -4452,7 +4452,7 @@ async fn a_worker_with_an_active_order_but_no_seller_row_is_admitted_onto_the_re
     assert_eq!(st.routing, "rented");
 
     // Once the order is gone there is neither order nor rig: refused.
-    orders.cancel(&order.id).await;
+    orders.cancel(&order.id).await.unwrap();
     let mut m2 = MockMiner::connect(proxy_addr).await.unwrap();
     let refused = match m2.setup().await {
         Err(_) => true,
@@ -4575,7 +4575,7 @@ async fn an_sv2_miner_under_a_high_pool_difficulty_is_measured_on_its_own_target
     assert_eq!(st.routing, "rented");
     // Billing is buffered; flush so the stored figure is the real one.
     orders.flush().await;
-    let o = orders.get(&order.id).await.unwrap();
+    let o = orders.get(&order.id).await.unwrap().unwrap();
     assert!(
         o.last_share_ms.is_some(),
         "the withheld share marks the rental live"
@@ -4765,7 +4765,7 @@ async fn an_sv1_miner_under_a_high_pool_difficulty_is_measured_on_its_own_target
     assert_eq!(st.routing, "rented");
     // Billing is buffered; flush so the stored figure is the real one.
     orders.flush().await;
-    let o = orders.get(&order.id).await.unwrap();
+    let o = orders.get(&order.id).await.unwrap().unwrap();
     assert!(
         o.last_share_ms.is_some(),
         "the withheld share marks the rental live"

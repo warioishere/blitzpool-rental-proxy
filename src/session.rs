@@ -413,14 +413,30 @@ mod delivery_tests {
         };
         d.measured(512.0, live_rental(&Routing::Idle, true), &orders);
         d.measured(512.0, live_rental(&rented_a, false), &orders);
-        assert_eq!(orders.get(&a.id).await.unwrap().last_share_ms, None);
-        assert_eq!(orders.get(&b.id).await.unwrap().last_share_ms, None);
+        assert_eq!(
+            orders.get(&a.id).await.unwrap().unwrap().last_share_ms,
+            None
+        );
+        assert_eq!(
+            orders.get(&b.id).await.unwrap().unwrap().last_share_ms,
+            None
+        );
         d.measured(512.0, live_rental(&rented_a, true), &orders);
-        assert!(orders.get(&a.id).await.unwrap().last_share_ms.is_some());
-        assert_eq!(orders.get(&b.id).await.unwrap().last_share_ms, None);
+        assert!(orders
+            .get(&a.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_share_ms
+            .is_some());
+        assert_eq!(
+            orders.get(&b.id).await.unwrap().unwrap().last_share_ms,
+            None
+        );
         assert!(orders
             .list()
             .await
+            .unwrap()
             .iter()
             .any(|o| o.id == a.id && o.last_share_ms.is_some()));
     }

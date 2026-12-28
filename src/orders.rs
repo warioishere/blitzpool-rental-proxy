@@ -10,7 +10,7 @@
 //! when the worker becomes known) and finished orders are ended after a
 //! restart. Measured delivered work (the billing basis) is accumulated here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -292,6 +292,22 @@ impl Order {
     }
 }
 
+/// Select [`OrderRow`]s; the literal is what follows `FROM orders`, then its
+/// bind arguments.
+macro_rules! select_orders {
+    ($tail:tt $(, $arg:expr)* $(,)?) => {
+        sqlx::query_as!(
+            OrderRow,
+            "SELECT id, worker, target_url, target_user, target_password, target_authority, \
+             fallback_url, fallback_user, fallback_password, fallback_authority, \
+             created_ms, until_ms, status, ended_ms, end_reason, end_detail, delivered_work, \
+             accepted_shares, submitted_shares, price_per_th_day, budget FROM orders"
+                + $tail
+            $(, $arg)*
+        )
+    };
+}
+
 /// Flat DB row → [`Order`].
 struct OrderRow {
     id: String,
@@ -369,6 +385,10 @@ struct WorkDelta {
     submitted: u64,
 }
 
+fn log_read_error(e: &sqlx::Error) {
+    warn!(error = %e, "reading orders failed");
+}
+
 pub struct OrderStore {
     pool: SqlitePool,
     /// Measured work / share counts buffered per order, flushed to the DB
@@ -393,6 +413,12 @@ impl OrderStore {
             health: Mutex::new(HashMap::new()),
             last_share: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Make every later access to the database fail.
+    #[cfg(test)]
+    pub async fn close_db(&self) {
+        self.pool.close().await;
     }
 
     /// `order` with its in-memory [`Order::last_share_ms`] filled in.
@@ -474,75 +500,62 @@ impl OrderStore {
         })
     }
 
-    pub async fn get(&self, id: &str) -> Option<Order> {
-        sqlx::query_as!(
-            OrderRow,
-            "SELECT id, worker, target_url, target_user, target_password, target_authority, \
-             fallback_url, fallback_user, fallback_password, fallback_authority, \
-             created_ms, until_ms, status, ended_ms, end_reason, end_detail, delivered_work, \
-             accepted_shares, submitted_shares, price_per_th_day, budget FROM orders WHERE id = ?",
-            id
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .map(|r| self.with_last_share(r.into_order()))
+    // The reads below hand a failed read on as an error: "no order" is an
+    // answer callers act on. The marketplace settles a rental whose order it
+    // is not shown.
+
+    pub async fn get(&self, id: &str) -> Result<Option<Order>, sqlx::Error> {
+        let row = select_orders!(" WHERE id = ?", id)
+            .fetch_optional(&self.pool)
+            .await
+            .inspect_err(log_read_error)?;
+        Ok(row.map(|r| self.with_last_share(r.into_order())))
     }
 
-    pub async fn list(&self) -> Vec<Order> {
-        sqlx::query_as!(
-            OrderRow,
-            "SELECT id, worker, target_url, target_user, target_password, target_authority, \
-             fallback_url, fallback_user, fallback_password, fallback_authority, \
-             created_ms, until_ms, status, ended_ms, end_reason, end_detail, delivered_work, \
-             accepted_shares, submitted_shares, price_per_th_day, budget FROM orders"
-        )
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| self.with_last_share(r.into_order()))
-        .collect()
+    pub async fn list(&self) -> Result<Vec<Order>, sqlx::Error> {
+        let rows = select_orders!("")
+            .fetch_all(&self.pool)
+            .await
+            .inspect_err(log_read_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| self.with_last_share(r.into_order()))
+            .collect())
     }
 
     /// All orders for a worker, oldest first — the rental history the
     /// marketplace rig chart renders as bands.
-    pub async fn list_for_worker(&self, worker: &str) -> Vec<Order> {
-        sqlx::query_as!(
-            OrderRow,
-            "SELECT id, worker, target_url, target_user, target_password, target_authority, \
-             fallback_url, fallback_user, fallback_password, fallback_authority, \
-             created_ms, until_ms, status, ended_ms, end_reason, end_detail, delivered_work, \
-             accepted_shares, submitted_shares, price_per_th_day, budget FROM orders WHERE worker = ? ORDER BY created_ms ASC",
-            worker
-        )
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| self.with_last_share(r.into_order()))
-        .collect()
+    pub async fn list_for_worker(&self, worker: &str) -> Result<Vec<Order>, sqlx::Error> {
+        let rows = select_orders!(" WHERE worker = ? ORDER BY created_ms ASC", worker)
+            .fetch_all(&self.pool)
+            .await
+            .inspect_err(log_read_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| self.with_last_share(r.into_order()))
+            .collect())
     }
 
-    /// The live order for a worker (used to resume a rental on reconnect).
-    pub async fn active_for_worker(&self, worker: &str, now: i64) -> Option<Order> {
-        let rows = sqlx::query_as!(
-            OrderRow,
-            "SELECT id, worker, target_url, target_user, target_password, target_authority, \
-             fallback_url, fallback_user, fallback_password, fallback_authority, \
-             created_ms, until_ms, status, ended_ms, end_reason, end_detail, delivered_work, \
-             accepted_shares, submitted_shares, price_per_th_day, budget FROM orders \
-             WHERE worker = ? AND status = 'active' AND (until_ms = 0 OR until_ms > ?)",
+    /// The live order for a worker (used to resume a rental on reconnect). A
+    /// failed read is an error, not "no order": taken for that, it would put a
+    /// rented rig on the seller's pool.
+    pub async fn active_for_worker(
+        &self,
+        worker: &str,
+        now: i64,
+    ) -> Result<Option<Order>, sqlx::Error> {
+        let rows = select_orders!(
+            " WHERE worker = ? AND status = 'active' AND (until_ms = 0 OR until_ms > ?)",
             worker,
             now
         )
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default();
-        rows.into_iter()
+        .inspect_err(log_read_error)?;
+        Ok(rows
+            .into_iter()
             .map(OrderRow::into_order)
-            .find(|o| !o.funding_exhausted())
+            .find(|o| !o.funding_exhausted()))
     }
 
     /// Replace an active order's pools; `None` when the order is not active.
@@ -581,7 +594,7 @@ impl OrderStore {
         if updated == 0 {
             return Ok(None);
         }
-        Ok(self.restart_pool_rules(id).await)
+        self.restart_pool_rules(id).await
     }
 
     /// Start the pool rules over for an active order from its share counts as
@@ -589,9 +602,11 @@ impl OrderStore {
     /// far. Returns the order. Buffered accounting is
     /// written first; shares a flush already under way is still writing are
     /// not in the counts read here.
-    pub async fn restart_pool_rules(&self, id: &str) -> Option<Order> {
+    pub async fn restart_pool_rules(&self, id: &str) -> Result<Option<Order>, sqlx::Error> {
         self.flush().await;
-        let order = self.get(id).await?;
+        let Some(order) = self.get(id).await? else {
+            return Ok(None);
+        };
         if order.status == OrderStatus::Active {
             self.health.lock().unwrap().insert(
                 id.to_string(),
@@ -602,7 +617,7 @@ impl OrderStore {
                 },
             );
         }
-        Some(order)
+        Ok(Some(order))
     }
 
     /// Buffer measured delivered work + accepted shares for an order; written to
@@ -653,7 +668,8 @@ impl OrderStore {
 
     /// Flush buffered accounting to the DB — one UPDATE per order, coalescing all
     /// the per-share deltas accumulated since the last flush. A no-op if nothing
-    /// is buffered. Never holds the buffer lock across the DB await.
+    /// is buffered. Never holds the buffer lock across the DB await. What could
+    /// not be written goes back into the buffer for the next flush.
     pub async fn flush(&self) {
         let drained: Vec<(String, WorkDelta)> = {
             let mut p = self.pending.lock().unwrap();
@@ -665,7 +681,7 @@ impl OrderStore {
         for (id, d) in drained {
             let accepted = d.accepted as i64;
             let submitted = d.submitted as i64;
-            let _ = sqlx::query!(
+            let res = sqlx::query!(
                 "UPDATE orders SET delivered_work = delivered_work + ?, \
                  accepted_shares = accepted_shares + ?, \
                  submitted_shares = submitted_shares + ? WHERE id = ?",
@@ -676,46 +692,66 @@ impl OrderStore {
             )
             .execute(&self.pool)
             .await;
+            if let Err(e) = res {
+                warn!(order = %id, error = %e, "booking delivered work failed; retrying at the next flush");
+                let mut p = self.pending.lock().unwrap();
+                let back = p.entry(id).or_default();
+                back.work += d.work;
+                back.accepted += d.accepted;
+                back.submitted += d.submitted;
+            }
         }
     }
 
-    /// Cancel an order; returns it (status updated) so the caller can revert.
-    pub async fn cancel(&self, id: &str) -> Option<Order> {
-        let existing = self.get(id).await?;
+    /// Cancel an active order; returns it (status updated) so the caller can
+    /// revert, `None` when the order is not active. One that ended keeps its
+    /// [`EndReason`] and end time.
+    pub async fn cancel(&self, id: &str) -> Result<Option<Order>, sqlx::Error> {
+        // Read first: once the order is cancelled, the caller must get it.
+        let Some(existing) = self.get(id).await? else {
+            return Ok(None);
+        };
         let now = now_ms();
         let reason = EndReason::Cancelled.as_str();
-        let _ = sqlx::query!(
-            "UPDATE orders SET status = 'cancelled', ended_ms = ?, end_reason = ? WHERE id = ?",
+        let updated = sqlx::query!(
+            "UPDATE orders SET status = 'cancelled', ended_ms = ?, end_reason = ? \
+             WHERE id = ? AND status = 'active'",
             now,
             reason,
             id
         )
         .execute(&self.pool)
-        .await;
-        self.health.lock().unwrap().remove(id);
-        Some(Order {
+        .await?
+        .rows_affected();
+        if updated == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Order {
             status: OrderStatus::Cancelled,
             ended_ms: now,
             end_reason: Some(EndReason::Cancelled),
             end_detail: None,
             ..existing
-        })
+        }))
     }
 
     /// Mark every active order that must end as ended, with its
     /// [`EndReason`], and return them so the caller can revert the
-    /// corresponding sessions. See [`Order::end_cause`] for the rules.
+    /// corresponding sessions. See [`Order::end_cause`] for the rules. Also
+    /// forgets the in-memory state of orders that are not active: a miner's
+    /// last shares can still add to it after its order ended.
     pub async fn take_finished(&self, now: i64) -> Vec<Order> {
-        let active = sqlx::query_as!(
-            OrderRow,
-            "SELECT id, worker, target_url, target_user, target_password, target_authority, \
-             fallback_url, fallback_user, fallback_password, fallback_authority, \
-             created_ms, until_ms, status, ended_ms, end_reason, end_detail, delivered_work, \
-             accepted_shares, submitted_shares, price_per_th_day, budget FROM orders WHERE status = 'active'"
-        )
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        let active = select_orders!(" WHERE status = 'active'")
+            .fetch_all(&self.pool)
+            .await;
+        let active = match active {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!(error = %e, "reading the active orders failed");
+                return Vec::new();
+            }
+        };
+        let mut live: HashSet<String> = active.iter().map(|r| r.id.clone()).collect();
 
         let mut finished = Vec::new();
         for o in active.into_iter().map(OrderRow::into_order) {
@@ -730,9 +766,9 @@ impl OrderStore {
                 continue;
             };
             let reason_str = reason.as_str();
-            let _ = sqlx::query!(
+            let res = sqlx::query!(
                 "UPDATE orders SET status = 'ended', ended_ms = ?, end_reason = ?, end_detail = ? \
-                 WHERE id = ?",
+                 WHERE id = ? AND status = 'active'",
                 now,
                 reason_str,
                 detail,
@@ -740,7 +776,17 @@ impl OrderStore {
             )
             .execute(&self.pool)
             .await;
-            self.health.lock().unwrap().remove(&o.id);
+            match res {
+                // Cancelled since it was read above.
+                Ok(r) if r.rows_affected() == 0 => continue,
+                Ok(_) => {}
+                // Still active in the DB: the next tick tries again.
+                Err(e) => {
+                    warn!(order = %o.id, error = %e, "ending the rental failed");
+                    continue;
+                }
+            }
+            live.remove(&o.id);
             finished.push(Order {
                 status: OrderStatus::Ended,
                 ended_ms: now,
@@ -749,6 +795,14 @@ impl OrderStore {
                 ..o
             });
         }
+        self.health
+            .lock()
+            .unwrap()
+            .retain(|id, _| live.contains(id));
+        self.last_share
+            .lock()
+            .unwrap()
+            .retain(|id, _| live.contains(id));
         finished
     }
 }
@@ -798,10 +852,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(o.last_share_ms, None);
-        assert_eq!(store.get(&o.id).await.unwrap().last_share_ms, None);
+        assert_eq!(store.get(&o.id).await.unwrap().unwrap().last_share_ms, None);
         store.note_share(&o.id, 2_000);
         store.note_share(&o.id, 1_000);
-        assert_eq!(store.get(&o.id).await.unwrap().last_share_ms, Some(2_000));
+        assert_eq!(
+            store.get(&o.id).await.unwrap().unwrap().last_share_ms,
+            Some(2_000)
+        );
     }
 
     #[tokio::test]
@@ -824,7 +881,7 @@ mod tests {
         let got = store.set_pools(&o.id, &pool, None).await.unwrap().unwrap();
         assert_eq!(got.target, pool);
         assert_eq!(got.fallback, None);
-        let stored = store.get(&o.id).await.unwrap();
+        let stored = store.get(&o.id).await.unwrap().unwrap();
         assert_eq!((stored.target, stored.fallback), (pool.clone(), None));
         assert_eq!(stored.id, o.id);
         assert_eq!(stored.created_ms, o.created_ms);
@@ -833,13 +890,13 @@ mod tests {
         assert_eq!((stored.accepted_shares, stored.submitted_shares), (2, 3));
 
         // An order that is over keeps the pools it ended on.
-        store.cancel(&o.id).await.unwrap();
+        store.cancel(&o.id).await.unwrap().unwrap();
         assert!(store
             .set_pools(&o.id, &target(), None)
             .await
             .unwrap()
             .is_none());
-        assert_eq!(store.get(&o.id).await.unwrap().target, pool);
+        assert_eq!(store.get(&o.id).await.unwrap().unwrap().target, pool);
     }
 
     #[tokio::test]
@@ -936,7 +993,13 @@ mod tests {
         let mut want = vec![silent.id.clone(), used_up.id.clone()];
         want.sort();
         assert_eq!(ended, want);
-        let detail = store.get(&silent.id).await.unwrap().end_detail.unwrap();
+        let detail = store
+            .get(&silent.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .end_detail
+            .unwrap();
         assert!(
             detail.starts_with(&format!("{UNACCEPTED_SUBMITS_LIMIT} shares submitted")),
             "the detail counts the new pool's submits only: {detail}"
@@ -971,7 +1034,7 @@ mod tests {
                 store.add_submitted(&o.id, 1);
                 store.add_work(&o.id, 1.0, 1);
                 if restart {
-                    store.restart_pool_rules(&o.id).await.unwrap();
+                    store.restart_pool_rules(&o.id).await.unwrap().unwrap();
                 }
                 store.add_submitted(&o.id, UNACCEPTED_SUBMITS_LIMIT);
                 o.id
@@ -985,8 +1048,60 @@ mod tests {
         assert_eq!(ended[0].id, restarted);
 
         // An order that is over gets no pool rules.
-        store.restart_pool_rules(&restarted).await.unwrap();
+        store.restart_pool_rules(&restarted).await.unwrap().unwrap();
         assert!(!store.health.lock().unwrap().contains_key(&restarted));
+    }
+
+    #[tokio::test]
+    async fn a_failing_database_loses_no_work_and_hides_no_rental() {
+        let pool = crate::db::test_pool().await;
+        let store = OrderStore::new(pool.clone());
+        let o = store
+            .create("wdb".into(), target(), None, 0, 1.0, 0.0)
+            .await
+            .unwrap();
+        store.add_work(&o.id, 7.0, 1);
+        store.add_submitted(&o.id, 2);
+        store.note_share(&o.id, 5);
+
+        let rename = |from: &str, to: &str| format!("ALTER TABLE {from} RENAME TO {to}");
+        sqlx::query(&rename("orders", "away"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        store.flush().await;
+        assert!(store.active_for_worker("wdb", now_ms()).await.is_err());
+        assert!(store.get(&o.id).await.is_err());
+        assert!(store.list().await.is_err());
+        assert!(store.cancel(&o.id).await.is_err());
+        assert!(store.take_finished(now_ms()).await.is_empty());
+        sqlx::query(&rename("away", "orders"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        store.add_work(&o.id, 1.0, 1);
+        store.flush().await;
+        let o = store.get(&o.id).await.unwrap().unwrap();
+        assert_eq!(o.delivered_work, 8.0);
+        assert_eq!((o.accepted_shares, o.submitted_shares), (2, 2));
+        assert_eq!(o.last_share_ms, Some(5));
+    }
+
+    #[tokio::test]
+    async fn an_ended_order_leaves_nothing_in_memory() {
+        let store = OrderStore::new(crate::db::test_pool().await);
+        let o = store
+            .create("wmem".into(), target(), None, 0, 1.0, 0.0)
+            .await
+            .unwrap();
+        store.cancel(&o.id).await.unwrap().unwrap();
+        // The miner's last shares, before it reconnects.
+        store.note_share(&o.id, 5);
+        store.note_rejected(&o.id, "stale".into());
+        store.take_finished(now_ms()).await;
+        assert!(store.last_share.lock().unwrap().is_empty());
+        assert!(store.health.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -996,10 +1111,18 @@ mod tests {
             .create("w1".into(), target(), None, 0, 0.0, 0.0)
             .await
             .unwrap(); // open-ended
-        assert!(store.active_for_worker("w1", now_ms()).await.is_some());
-        let cancelled = store.cancel(&o.id).await.unwrap();
+        assert!(store
+            .active_for_worker("w1", now_ms())
+            .await
+            .unwrap()
+            .is_some());
+        let cancelled = store.cancel(&o.id).await.unwrap().unwrap();
         assert_eq!(cancelled.status, OrderStatus::Cancelled);
-        assert!(store.active_for_worker("w1", now_ms()).await.is_none());
+        assert!(store
+            .active_for_worker("w1", now_ms())
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -1010,7 +1133,7 @@ mod tests {
             .create("wend".into(), target(), None, 0, 1.0, 0.0)
             .await
             .unwrap();
-        let c = store.cancel(&o1.id).await.unwrap();
+        let c = store.cancel(&o1.id).await.unwrap().unwrap();
         assert!(c.ended_ms > 0, "cancel sets ended_ms");
         assert_eq!(c.status, OrderStatus::Cancelled);
         assert_eq!(c.end_reason, Some(EndReason::Cancelled));
@@ -1026,15 +1149,17 @@ mod tests {
             expired.iter().any(|o| o.id == o2.id && o.ended_ms > 0),
             "take_finished sets ended_ms"
         );
-        let stored = store.get(&o2.id).await.unwrap();
+        // Cancelling it now does not turn it into a cancelled one.
+        assert!(store.cancel(&o2.id).await.unwrap().is_none());
+        let stored = store.get(&o2.id).await.unwrap().unwrap();
         assert_eq!(stored.end_reason, Some(EndReason::Deadline));
         assert_eq!(
-            store.get(&o1.id).await.unwrap().end_reason,
+            store.get(&o1.id).await.unwrap().unwrap().end_reason,
             Some(EndReason::Cancelled)
         );
 
         // Both orders come back for the worker, oldest first, all ended.
-        let all = store.list_for_worker("wend").await;
+        let all = store.list_for_worker("wend").await.unwrap();
         assert_eq!(all.len(), 2);
         assert!(all.iter().all(|o| o.worker == "wend" && o.ended_ms > 0));
         assert_eq!(all[0].id, o1.id, "oldest first");
@@ -1058,7 +1183,7 @@ mod tests {
             .await
             .is_ok());
         // Once the first ends, the worker can be rented again.
-        store.cancel(&first.id).await.unwrap();
+        store.cancel(&first.id).await.unwrap().unwrap();
         assert!(store
             .create("w7".into(), target(), None, 0, 0.0, 0.0)
             .await
@@ -1079,7 +1204,11 @@ mod tests {
         let expired = store.take_finished(now_ms()).await;
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].worker, "w2");
-        assert!(store.active_for_worker("w3", now_ms()).await.is_some());
+        assert!(store
+            .active_for_worker("w3", now_ms())
+            .await
+            .unwrap()
+            .is_some());
         assert!(store.take_finished(now_ms()).await.is_empty());
     }
 
@@ -1100,7 +1229,7 @@ mod tests {
         store.add_work(&o.id, work_for_100_th_days, 1);
         store.flush().await;
 
-        let after = store.get(&o.id).await.unwrap();
+        let after = store.get(&o.id).await.unwrap().unwrap();
         assert!((after.cost() - 100.0).abs() < 1e-6, "cost ≈ budget");
         assert_eq!(after.budget_remaining(), 0.0);
 
@@ -1130,7 +1259,7 @@ mod tests {
         let ended = store.take_finished(now_ms()).await;
         assert_eq!(ended.len(), 1);
         assert_eq!(ended[0].end_reason, Some(EndReason::PoolRejectsShares));
-        let stored = store.get(&o.id).await.unwrap();
+        let stored = store.get(&o.id).await.unwrap().unwrap();
         assert_eq!(stored.status, OrderStatus::Ended);
         assert_eq!(stored.end_reason, Some(EndReason::PoolRejectsShares));
         assert!(
@@ -1138,7 +1267,11 @@ mod tests {
             "{:?}",
             stored.end_detail
         );
-        assert!(store.active_for_worker("wp", now_ms()).await.is_none());
+        assert!(store
+            .active_for_worker("wp", now_ms())
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -1165,7 +1298,11 @@ mod tests {
         let ended = store.take_finished(now_ms()).await;
         assert_eq!(ended.len(), 1);
         assert_eq!(ended[0].id, dead.id);
-        assert!(store.active_for_worker("wa", now_ms()).await.is_some());
+        assert!(store
+            .active_for_worker("wa", now_ms())
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]
@@ -1196,7 +1333,7 @@ mod tests {
         let ended = store.take_finished(now_ms()).await;
         assert_eq!(ended.len(), 1);
         assert_eq!(ended[0].end_reason, Some(EndReason::PoolRejectsShares));
-        let detail = store.get(&o.id).await.unwrap().end_detail.unwrap();
+        let detail = store.get(&o.id).await.unwrap().unwrap().end_detail.unwrap();
         assert!(
             detail.contains("rejected in a row") && detail.contains("Worker banned"),
             "{detail}"
@@ -1236,7 +1373,7 @@ mod tests {
         assert_eq!(ended.len(), 1);
         assert_eq!(ended[0].end_reason, Some(EndReason::PoolConnectionUnstable));
         assert_eq!(
-            store.get(&o.id).await.unwrap().end_reason,
+            store.get(&o.id).await.unwrap().unwrap().end_reason,
             Some(EndReason::PoolConnectionUnstable)
         );
     }
@@ -1267,7 +1404,7 @@ mod tests {
         store.add_work(&o.id, 1.5, 1);
         store.add_submitted(&o.id, 4);
         store.flush().await;
-        let got = store.get(&o.id).await.unwrap();
+        let got = store.get(&o.id).await.unwrap().unwrap();
         assert!((got.delivered_work - 4.0).abs() < 1e-9);
         assert_eq!(got.accepted_shares, 3);
         assert_eq!(got.submitted_shares, 4);
@@ -1287,13 +1424,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(o.fallback, Some(fb.clone()));
-        assert_eq!(store.get(&o.id).await.unwrap().fallback, Some(fb));
+        assert_eq!(store.get(&o.id).await.unwrap().unwrap().fallback, Some(fb));
         // No fallback round-trips as None.
         let o2 = store
             .create("wf2".into(), target(), None, 0, 0.0, 0.0)
             .await
             .unwrap();
-        assert!(store.get(&o2.id).await.unwrap().fallback.is_none());
+        assert!(store.get(&o2.id).await.unwrap().unwrap().fallback.is_none());
     }
 
     #[tokio::test]
@@ -1306,13 +1443,13 @@ mod tests {
         store.add_work(&o.id, 3.0, 2);
         store.add_submitted(&o.id, 5);
         // Buffered — not yet in the DB.
-        let before = store.get(&o.id).await.unwrap();
+        let before = store.get(&o.id).await.unwrap().unwrap();
         assert_eq!(before.delivered_work, 0.0);
         assert_eq!(before.accepted_shares, 0);
         assert_eq!(before.submitted_shares, 0);
         // Flush coalesces the buffered deltas into one write.
         store.flush().await;
-        let after = store.get(&o.id).await.unwrap();
+        let after = store.get(&o.id).await.unwrap().unwrap();
         assert!((after.delivered_work - 3.0).abs() < 1e-9);
         assert_eq!(after.accepted_shares, 2);
         assert_eq!(after.submitted_shares, 5);
@@ -1330,6 +1467,6 @@ mod tests {
                 .id
         };
         let reloaded = OrderStore::new(pool);
-        assert!(reloaded.get(&id).await.is_some());
+        assert!(reloaded.get(&id).await.unwrap().is_some());
     }
 }

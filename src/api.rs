@@ -137,12 +137,22 @@ pub async fn serve(addr: String, state: AppState) -> anyhow::Result<()> {
 
 type ApiError = (StatusCode, String);
 
+/// A failed database access as an API error.
+fn db_error(e: sqlx::Error) -> ApiError {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
 /// A rig with a live rental is frozen: its seller row is neither edited nor
 /// deleted until the order ends. The live session reads the row only at
 /// connect, so an edit would not reach it, and a deleted row drops the rig from
 /// the hashrate history while the buyer's order still runs.
 async fn rented_guard(s: &AppState, worker: &str) -> Result<(), ApiError> {
-    if s.orders.active_for_worker(worker, now_ms()).await.is_some() {
+    let active = s
+        .orders
+        .active_for_worker(worker, now_ms())
+        .await
+        .map_err(db_error)?;
+    if active.is_some() {
         return Err((StatusCode::CONFLICT, "rig is already rented".into()));
     }
     Ok(())
@@ -202,6 +212,7 @@ async fn get_seller_history(
         .orders
         .list_for_worker(&worker)
         .await
+        .map_err(db_error)?
         .into_iter()
         .filter_map(|o| {
             // Band end: now for a live rental; the exact end for one that ended
@@ -274,7 +285,10 @@ fn enrich_sellers(
 /// List rigs. `?seller=<address>` filters to that seller's rigs (dashboard);
 /// no filter returns all (operator view). Each rig carries live `online`,
 /// `hashrate_hs` and `rented` derived from the connected sessions + orders.
-async fn list_sellers(State(s): State<AppState>, Query(q): Query<SellerQuery>) -> Json<Value> {
+async fn list_sellers(
+    State(s): State<AppState>,
+    Query(q): Query<SellerQuery>,
+) -> Result<Json<Value>, ApiError> {
     let sellers = match q.seller.as_deref() {
         Some(addr) if !addr.is_empty() => s.sellers.list_for_seller(addr).await,
         _ => s.sellers.list().await,
@@ -291,11 +305,14 @@ async fn list_sellers(State(s): State<AppState>, Query(q): Query<SellerQuery>) -
         .orders
         .list()
         .await
+        .map_err(db_error)?
         .into_iter()
         .filter(|o| o.is_live(now))
         .map(|o| o.worker)
         .collect();
-    Json(json!({ "sellers": enrich_sellers(sellers, &live, &rented) }))
+    Ok(Json(
+        json!({ "sellers": enrich_sellers(sellers, &live, &rented) }),
+    ))
 }
 
 fn default_true() -> bool {
@@ -359,10 +376,7 @@ async fn set_seller(
         rentable: req.rentable,
         max_rental_secs: req.max_rental_secs.max(0),
     };
-    s.sellers
-        .set(worker.clone(), rig)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    s.sellers.set(worker.clone(), rig).await.map_err(db_error)?;
     // If connected + idle, switch to the new default pool now — to every miner
     // of the rig (a rented session keeps its buyer target). Force a reconnect
     // (not a live re-point): the store is already updated above, so the miner
@@ -391,7 +405,7 @@ async fn set_rentable(
         .sellers
         .set_rentable(&worker, req.rentable)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(db_error)?;
     if !updated {
         return Err((StatusCode::NOT_FOUND, "rig not found".into()));
     }
@@ -403,11 +417,7 @@ async fn delete_seller(
     Path(worker): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     rented_guard(&s, &worker).await?;
-    let removed = s
-        .sellers
-        .remove(&worker)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let removed = s.sellers.remove(&worker).await.map_err(db_error)?;
     Ok(Json(json!({"ok": true, "removed": removed})))
 }
 
@@ -420,16 +430,17 @@ fn order_json(o: &crate::orders::Order) -> Value {
     v
 }
 
-async fn list_orders(State(s): State<AppState>) -> Json<Value> {
-    let orders: Vec<Value> = s.orders.list().await.iter().map(order_json).collect();
-    Json(json!({ "orders": orders }))
+async fn list_orders(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let orders = s.orders.list().await.map_err(db_error)?;
+    let orders: Vec<Value> = orders.iter().map(order_json).collect();
+    Ok(Json(json!({ "orders": orders })))
 }
 
 async fn get_order(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    match s.orders.get(&id).await {
+    match s.orders.get(&id).await.map_err(db_error)? {
         Some(o) => Ok(Json(order_json(&o))),
         None => Err((StatusCode::NOT_FOUND, "order not found".into())),
     }
@@ -660,6 +671,7 @@ async fn set_order_pools(
         .orders
         .get(&id)
         .await
+        .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "order not found".to_string()))?;
     let not_active = || (StatusCode::CONFLICT, "order is not active".to_string());
     if !order.is_live(now_ms()) {
@@ -677,7 +689,7 @@ async fn set_order_pools(
         .orders
         .set_pools(&id, &target, fallback.as_ref())
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(db_error)?
         .ok_or_else(not_active)?;
     // The order is stored, so every reconnect resolves the new pools. An SV2
     // bundle rig is retired first: it is routed to this order already and
@@ -686,7 +698,11 @@ async fn set_order_pools(
         crate::control::reconnect_worker(&s.registry, &s.sv2_rigs, &order.worker).await;
     // Once more with the miners dropped: a share the replaced pool accepted
     // since the pools were stored would count as the new pools' first.
-    let order = s.orders.restart_pool_rules(&id).await.unwrap_or(order);
+    let order = match s.orders.restart_pool_rules(&id).await {
+        Ok(Some(order)) => order,
+        // The pools are stored and the miners moved; that is the answer.
+        Ok(None) | Err(_) => order,
+    };
     Ok(Json(json!({
         "ok": true,
         "order": order_json(&order),
@@ -695,16 +711,18 @@ async fn set_order_pools(
 }
 
 /// Cancel an order; if the worker is connected, revert it to its default pool.
+/// An order that is over already stays as it ended, and its worker, which may
+/// be serving another rental by now, is left alone.
 async fn cancel_order(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let order = s
-        .orders
-        .cancel(&id)
-        .await
-        .ok_or((StatusCode::NOT_FOUND, "order not found".to_string()))?;
-    let reconnected = s.registry.force_reconnect_all(&order.worker).await;
+    let cancelled = s.orders.cancel(&id).await.map_err(db_error)?;
+    let reconnected = match cancelled {
+        Some(order) => s.registry.force_reconnect_all(&order.worker).await,
+        None if s.orders.get(&id).await.map_err(db_error)?.is_some() => 0,
+        None => return Err((StatusCode::NOT_FOUND, "order not found".to_string())),
+    };
     Ok(Json(json!({"ok": true, "reconnected": reconnected})))
 }
 
@@ -840,6 +858,25 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let v = body_json(resp).await;
         assert_eq!(v["sessions"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_database_is_a_500_and_not_an_empty_list_of_orders() {
+        let (app, orders) = app_with_orders().await;
+        orders.close_db().await;
+        for uri in ["/api/orders", "/api/orders/o1", "/api/sellers"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::get(uri)
+                        .header("authorization", BEARER)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
+        }
     }
 
     #[tokio::test]
@@ -1098,7 +1135,10 @@ mod tests {
         let v = body_json(resp).await;
         assert_eq!(v["error"], "pool-unreachable");
         assert_eq!(v["pool"], "primary");
-        assert_eq!(orders.get(&order.id).await.unwrap().target, buyer_target());
+        assert_eq!(
+            orders.get(&order.id).await.unwrap().unwrap().target,
+            buyer_target()
+        );
 
         // A failing fallback refuses the change as a whole.
         let body = format!(
@@ -1112,7 +1152,10 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body_json(resp).await["pool"], "fallback");
-        assert_eq!(orders.get(&order.id).await.unwrap().target, buyer_target());
+        assert_eq!(
+            orders.get(&order.id).await.unwrap().unwrap().target,
+            buyer_target()
+        );
 
         // A pool that takes the rig's login replaces the order's.
         let body = format!(
@@ -1130,7 +1173,7 @@ mod tests {
         assert_eq!(v["order"]["target"]["url"], live.url.as_str());
         assert_eq!(v["order"]["budget"], 9.0);
         assert_eq!(v["reconnected"], 0, "no miner is connected");
-        let stored = orders.get(&order.id).await.unwrap();
+        let stored = orders.get(&order.id).await.unwrap().unwrap();
         assert_eq!(stored.target.url, live.url);
         assert_eq!(stored.target.user, "b2");
         assert_eq!(stored.target.password, "p");
@@ -1180,7 +1223,10 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         assert!(body_text(resp).await.contains("not active"));
-        assert_eq!(orders.get(&order.id).await.unwrap().target, buyer_target());
+        assert_eq!(
+            orders.get(&order.id).await.unwrap().unwrap().target,
+            buyer_target()
+        );
     }
 
     #[tokio::test]
@@ -1211,7 +1257,7 @@ mod tests {
         let resp = app.clone().oneshot(del()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
 
-        orders.cancel(&order.id).await;
+        orders.cancel(&order.id).await.unwrap();
         assert_eq!(
             app.clone().oneshot(put()).await.unwrap().status(),
             StatusCode::OK

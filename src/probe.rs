@@ -375,6 +375,11 @@ pub(crate) mod tests {
         Refuse,
         /// Accept the login and never send a job.
         Silent,
+        /// Like `Silent`, handing out `extranonce1`.
+        Idle { extranonce1: &'static str },
+        /// Like `Silent`, accepting every share: difficulty 5000 right after
+        /// the subscribe reply, "512" (a string) after each share.
+        Retargets,
         /// Like `Job`, for a login as `worker` only; refuse any other.
         JobFor {
             worker: String,
@@ -393,10 +398,14 @@ pub(crate) mod tests {
             .collect()
     }
 
+    fn set_difficulty(difficulty: Value) -> Value {
+        json!({"id": null, "method": "mining.set_difficulty", "params": [difficulty]})
+    }
+
     /// A mock SV1 pool that answers every connection; the SV2 probe's Noise
     /// bytes are not JSON and get the connection closed, as a real SV1 pool
     /// would.
-    async fn mock_sv1_pool(listener: TcpListener, mode: Sv1Pool) {
+    pub(crate) async fn mock_sv1_pool(listener: TcpListener, mode: Sv1Pool) {
         loop {
             let Ok((sock, _)) = listener.accept().await else {
                 return;
@@ -412,13 +421,32 @@ pub(crate) mod tests {
                     let id = req["id"].clone();
                     let out = match req["method"].as_str() {
                         Some("mining.subscribe") => {
-                            json!({"id": id, "result": [[], "deadbeef", 4], "error": null})
-                                .to_string()
+                            let extranonce1 = match &mode {
+                                Sv1Pool::Idle { extranonce1 } => extranonce1,
+                                _ => "deadbeef",
+                            };
+                            let reply =
+                                json!({"id": id, "result": [[], extranonce1, 4], "error": null});
+                            match &mode {
+                                Sv1Pool::Retargets => {
+                                    format!("{reply}\n{}", set_difficulty(json!(5000)))
+                                }
+                                _ => reply.to_string(),
+                            }
                         }
+                        Some("mining.configure") => json!({"id": id, "result": {
+                            "version-rolling": true, "version-rolling.mask": "1fffe000"
+                        }, "error": null})
+                        .to_string(),
+                        Some("mining.submit") if matches!(mode, Sv1Pool::Retargets) => format!(
+                            "{}\n{}",
+                            json!({"id": id, "result": true, "error": null}),
+                            set_difficulty(json!("512"))
+                        ),
                         Some("mining.authorize") => match &mode {
                             Sv1Pool::JobFor { worker, .. } if req["params"][0] != json!(worker) => json!({"id": id, "result": false, "error": [24, "Unauthorized worker", null]}).to_string(),
                             Sv1Pool::Refuse => json!({"id": id, "result": false, "error": [24, "Unauthorized worker", null]}).to_string(),
-                            Sv1Pool::Silent => json!({"id": id, "result": true, "error": null}).to_string(),
+                            Sv1Pool::Silent | Sv1Pool::Idle { .. } | Sv1Pool::Retargets => json!({"id": id, "result": true, "error": null}).to_string(),
                             Sv1Pool::Job { height, prev } | Sv1Pool::JobFor { height, prev, .. } => {
                                 let h = height.to_le_bytes();
                                 let coinb1 = format!(

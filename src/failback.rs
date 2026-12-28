@@ -138,7 +138,10 @@ impl Failback {
         chain: Option<&Electrum>,
     ) -> Round {
         let mut on_fallback = Vec::new();
-        for order in orders.list().await {
+        let Ok(all) = orders.list().await else {
+            return Round::default();
+        };
+        for order in all {
             if order.is_live(now_ms()) && on_its_fallback(&order, registry).await {
                 on_fallback.push(order);
             }
@@ -174,7 +177,7 @@ impl Failback {
             }
             // The probes took time: move the rental only if it still runs on
             // the pools they were about, and still on its fallback.
-            let current = orders.get(&order.id).await.filter(|o| {
+            let current = orders.get(&order.id).await.ok().flatten().filter(|o| {
                 o.is_live(now_ms()) && o.target == order.target && o.fallback == order.fallback
             });
             let still_on_fallback = match &current {

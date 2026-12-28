@@ -772,7 +772,7 @@ impl Sv2Session {
         let order = self
             .orders
             .get(&order_id)
-            .await
+            .await?
             .ok_or_else(|| anyhow!("order {order_id} not found"))?;
         order
             .connect_with_fallback(|target| self.switch_to(order_id.clone(), target))
@@ -917,13 +917,17 @@ impl Sv2Session {
                 if session.inner.lock().await.retired {
                     return;
                 }
-                let Some(order) = session
+                let order = match session
                     .orders
                     .active_for_worker(&worker, crate::orders::now_ms())
                     .await
-                else {
-                    info!(%worker, "attach retry: no active rental any more; giving up");
-                    return;
+                {
+                    Ok(Some(order)) => order,
+                    Ok(None) => {
+                        info!(%worker, "attach retry: no active rental any more; giving up");
+                        return;
+                    }
+                    Err(_) => continue,
                 };
                 let current = session.current_order_id().await;
                 if current.as_deref() == Some(order.id.as_str()) {
@@ -2267,7 +2271,7 @@ pub async fn handle_seller_miner_sv2(
     let active_order = ctx
         .orders
         .active_for_worker(&worker, crate::orders::now_ms())
-        .await;
+        .await?;
     let (open_target, routing) = match (&active_order, &idle_target) {
         (Some(o), _) => (
             o.target.clone(),
@@ -2397,8 +2401,10 @@ pub async fn handle_seller_miner_sv2(
                 .active_for_worker(&worker, crate::orders::now_ms())
                 .await;
             let moved = match &order_now {
-                Some(o) => routing.order_id() != Some(o.id.as_str()),
-                None => {
+                Ok(Some(o)) => routing.order_id() != Some(o.id.as_str()),
+                // Unknown: the reconnect resolves it again.
+                Err(_) => true,
+                Ok(None) => {
                     routing.order_id().is_some()
                         || ctx.sellers.default_pool(&worker).await.as_ref() != Some(&open_target)
                 }

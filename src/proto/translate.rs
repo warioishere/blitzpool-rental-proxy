@@ -144,13 +144,15 @@ pub fn notify_from_line(line: &str) -> Option<server_to_client::Notify> {
 }
 
 /// Parse an SV1 `mining.set_difficulty` line into its difficulty value (the
-/// first parameter, a number or a numeric string).
+/// first parameter, a number or a numeric string). Shares are billed by it, so
+/// a string that parses to NaN or infinity is not one.
 pub fn set_difficulty_from_line(line: &str) -> Option<f64> {
     let params = notification_params(line, "mining.set_difficulty")?;
     let first = params.as_array()?.first()?;
     first
         .as_f64()
         .or_else(|| first.as_str()?.trim().parse::<f64>().ok())
+        .filter(|d| d.is_finite())
 }
 
 /// The params of an SV1 line carrying `method`, read the way pools send it:

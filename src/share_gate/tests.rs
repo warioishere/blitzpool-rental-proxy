@@ -586,6 +586,8 @@ fn an_updated_device_max_survives_an_upstream_swap() {
 fn sv1_difficulty_as_a_string_and_notify_with_extra_params_are_read() {
     let sd = r#"{"id":null,"method":"mining.set_difficulty","params":["2048"]}"#;
     assert_eq!(translate::set_difficulty_from_line(sd), Some(2048.0));
+    let nan = sd.replace("2048", "nan");
+    assert_eq!(translate::set_difficulty_from_line(&nan), None);
     let mut v: serde_json::Value = serde_json::from_str(&notify_line()).unwrap();
     v["params"]
         .as_array_mut()

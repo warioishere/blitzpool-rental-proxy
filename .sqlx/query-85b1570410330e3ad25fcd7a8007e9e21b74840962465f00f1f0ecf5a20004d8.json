@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE orders SET status = 'ended', ended_ms = ?, end_reason = ?, end_detail = ? WHERE id = ? AND status = 'active'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "85b1570410330e3ad25fcd7a8007e9e21b74840962465f00f1f0ecf5a20004d8"
+}
