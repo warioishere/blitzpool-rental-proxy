@@ -26,8 +26,9 @@
 //! work.
 //!
 //! Targets are per job, as the SV2 Mining Protocol has them (SetTarget applies
-//! to jobs sent after it): a share is judged by the targets in force when its
-//! job reached the miner, or by newer easier ones. A block-solving share always
+//! to jobs sent after it, and to future jobs once they are activated): a share is
+//! judged by the targets in force when its job became the miner's work, or by
+//! newer easier ones. A block-solving share always
 //! goes to the pool.
 //!
 //! While the miner target rests only on the pool's (no device figure, nothing
@@ -132,14 +133,18 @@ pub struct DeviceEstimate {
     device_max: Target,
 }
 
-/// The targets in force when a job reached the miner. Per the SV2 spec
-/// (Mining Protocol / SetTarget) a new target applies to jobs sent after it;
-/// a job keeps the target it came with, and pools validate it that way.
+/// The targets in force when a job became the miner's work. Per the SV2 spec
+/// (Mining Protocol / SetTarget) a new target applies to jobs sent after it
+/// and to future jobs not activated yet; an active job keeps its target, and
+/// pools validate it that way.
 #[derive(Debug, Clone, Copy)]
 struct JobTargets {
     job_id: u32,
     downstream: Target,
     upstream: Target,
+    /// The target the share is worth when that is not `upstream`: for a job sent
+    /// before the pool set one, the first it sets. See [`ShareGate::billed`].
+    worth: Option<Target>,
 }
 
 /// One downstream channel's share gate. See the module docs.
@@ -147,6 +152,9 @@ struct JobTargets {
 pub struct ShareGate {
     tracker: Tracker,
     upstream: Target,
+    /// False while `upstream` is only SV1's default difficulty of 1, because
+    /// the pool has not set one.
+    upstream_set: bool,
     downstream: Target,
     /// The easiest target the device accepts (SV2 `max_target`); the vardiff
     /// target never goes easier than this.
@@ -261,6 +269,7 @@ impl ShareGate {
         let mut gate = Self {
             tracker,
             upstream,
+            upstream_set: upstream_target.is_some(),
             downstream: upstream,
             device_max: target_from_le(device_max),
             jobs: VecDeque::new(),
@@ -378,6 +387,33 @@ impl ShareGate {
         Some(new.to_le_bytes())
     }
 
+    /// The pool target a share on `job_id` has to meet: the easier of the one
+    /// its job came with and the current one. Pools judge a share by the first,
+    /// some also by the second; a job the gate does not know counts as current.
+    fn pool_bound(&self, job_id: u32) -> Target {
+        self.job(job_id)
+            .map_or(self.upstream, |j| j.upstream.max(self.upstream))
+    }
+
+    /// The pool's current difficulty.
+    pub fn pool_difficulty(&self) -> f64 {
+        difficulty(self.upstream)
+    }
+
+    /// The difficulty a share on `job_id` is billed at when the pool accepts
+    /// it: the easier of what its job is worth and the current one, so no more
+    /// than the pool credits. A job the gate does not know counts as the
+    /// easiest it remembers. The pool may well know it, by a spelling of the id
+    /// that the miner chose to hide an easy job behind a harder difficulty.
+    pub fn billed(&self, job_id: u32) -> f64 {
+        let worth = |j: &JobTargets| j.worth.unwrap_or(j.upstream);
+        let job = match self.job(job_id) {
+            Some(job) => Some(worth(&job)),
+            None => self.jobs.iter().map(worth).max(),
+        };
+        difficulty(job.map_or(self.upstream, |t| t.max(self.upstream)))
+    }
+
     /// The miner target (32 bytes, little-endian).
     pub fn downstream_target(&self) -> [u8; 32] {
         self.downstream.to_le_bytes()
@@ -400,6 +436,14 @@ impl ShareGate {
     /// The pool set a new target. Returns the new miner target when it moved.
     pub fn set_upstream_target(&mut self, target: &[u8]) -> Option<[u8; 32]> {
         self.upstream = target_from_le(target);
+        if !self.upstream_set {
+            // A pool that sends its job before its first difficulty means the
+            // job to be worth that, not SV1's default.
+            self.upstream_set = true;
+            for job in &mut self.jobs {
+                job.worth = Some(self.upstream);
+            }
+        }
         if self.seed == Seed::Pool {
             self.estimate = self.floor(hashrate_for(self.upstream));
         }
@@ -420,7 +464,7 @@ impl ShareGate {
         }
     }
 
-    /// Remember the targets in force for a job reaching the miner now.
+    /// Remember the targets in force for a job sent or activated now.
     fn note_job(&mut self, job_id: u32) {
         self.jobs.retain(|j| j.job_id != job_id);
         if self.jobs.len() >= JOB_TARGETS {
@@ -430,6 +474,7 @@ impl ShareGate {
             job_id,
             downstream: self.downstream,
             upstream: self.upstream,
+            worth: None,
         });
     }
 
@@ -456,6 +501,9 @@ impl ShareGate {
     }
 
     pub fn on_prev_hash(&mut self, prev: SetNewPrevHashOwned) {
+        // It activates a future job, which takes the targets in force now, not
+        // those from when it was announced.
+        self.note_job(prev.job_id);
         let res = match &mut self.tracker {
             Tracker::Extended(c) => c.on_set_new_prev_hash(prev).map_err(|e| format!("{e:?}")),
             Tracker::Standard(c) => c.on_set_new_prev_hash(prev).map_err(|e| format!("{e:?}")),
@@ -514,10 +562,8 @@ impl ShareGate {
         if measured.is_some() {
             self.placed_since_retarget += 1;
         }
-        // The pool judges a share by the target its job came with, or a newer
-        // easier one: the easier of the two decides. A block always goes up.
-        let pool_bound = job.map_or(self.upstream, |j| j.upstream.max(self.upstream));
-        if block || h <= pool_bound {
+        // A block always goes up.
+        if block || h <= self.pool_bound(job_id) {
             return Verdict::Forward { measured };
         }
         match measured {
@@ -637,6 +683,13 @@ impl Sv1Gate {
         }
     }
 
+    /// See [`ShareGate::billed`]; `job_id` is the pool's.
+    pub fn billed(&self, job_id: &str) -> f64 {
+        // Tracked ids start at 1, so 0 is a job the gate does not know.
+        let id = self.job_ids.get(job_id).copied().unwrap_or(0);
+        self.gate.billed(id)
+    }
+
     /// Whether the gate can judge the miner's shares; see
     /// [`ShareGate::is_tracking`].
     pub fn is_tracking(&self) -> bool {
@@ -664,7 +717,9 @@ impl Sv1Gate {
             let fresh = Sv1Gate::new(
                 &extranonce1,
                 extranonce2_size,
-                Some(self.gate.upstream.to_le_bytes()),
+                self.gate
+                    .upstream_set
+                    .then(|| self.gate.upstream.to_le_bytes()),
             );
             let sent = self.sent_difficulty;
             *self = self.renewed(fresh);

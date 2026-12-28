@@ -142,6 +142,30 @@ impl Delivery {
         true
     }
 
+    /// Book `shares` pool-accepted shares worth `work`: here, and on the order
+    /// `routing` names. With `measured_by_gate` false no share of the channel
+    /// is ever measured, so the accepted work feeds the hashrate instead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn book(
+        &mut self,
+        work: f64,
+        shares: u64,
+        measured_by_gate: bool,
+        routing: &Routing,
+        upstream_alive: bool,
+        worker: &str,
+        orders: &crate::orders::OrderStore,
+    ) {
+        if !measured_by_gate {
+            self.measured(work, live_rental(routing, upstream_alive), orders);
+        }
+        if self.accepted(work, shares, worker) {
+            if let Some(order_id) = routing.order_id() {
+                orders.add_work(order_id, work, shares);
+            }
+        }
+    }
+
     /// Feed the hashrate window one measured share, credited at the
     /// `difficulty` of the miner target it met, and mark `rental` live
     /// ([`crate::orders::Order::last_share_ms`]); see [`live_rental`] for which
@@ -201,6 +225,74 @@ pub fn live_rental(routing: &Routing, upstream_alive: bool) -> Option<&str> {
     } else {
         None
     }
+}
+
+/// Requests sent to a pool and not answered yet, oldest first, by the number the
+/// proxy gave each. The proxy numbers them itself: an answer is worth money, and
+/// a miner that picked the numbers could have it matched to another share.
+pub type Unanswered<T> = VecDeque<(u32, T)>;
+
+/// How many unanswered requests are kept: far more than a pool leaves open that
+/// answers at all.
+const MAX_UNANSWERED: usize = 10_000;
+
+/// Request `seq` went to the pool.
+pub fn await_answer<T>(queue: &mut Unanswered<T>, seq: u32, t: T) {
+    if queue.len() >= MAX_UNANSWERED {
+        queue.pop_front();
+    }
+    queue.push_back((seq, t));
+}
+
+/// Take what a `SubmitSharesSuccess { last_seq, count }` acknowledges off
+/// `queue`: everything up to the share it names. When it names none that is
+/// waiting, the oldest `count`.
+pub fn take_acked<T>(queue: &mut Unanswered<T>, last_seq: u32, count: u32) -> Vec<T> {
+    let named = queue.iter().position(|(seq, _)| *seq == last_seq);
+    let n = named.map_or(count as usize, |i| i + 1).min(queue.len());
+    queue.drain(..n).map(|(_, t)| t).collect()
+}
+
+/// Take the request numbered `seq` off `queue`.
+pub fn take_one<T>(queue: &mut Unanswered<T>, seq: u32) -> Option<T> {
+    let pos = queue.iter().position(|(s, _)| *s == seq)?;
+    queue.remove(pos).map(|(_, t)| t)
+}
+
+/// `(work, shares)` to bill for `billed`, the shares a pool's ack covers, when
+/// it says it accepted `count`. A pool that accepted fewer does not say which,
+/// so the cheapest are billed; shares it never got are not. The last value is
+/// how many it settled without accepting them.
+pub fn acked_work(mut billed: Vec<f64>, count: u32) -> (f64, u64, u64) {
+    let settled = billed.len();
+    billed.sort_by(f64::total_cmp);
+    billed.truncate(count as usize);
+    let left_out = settled - billed.len();
+    (billed.iter().sum(), billed.len() as u64, left_out as u64)
+}
+
+/// What the end rules are told about shares an ack leaves out.
+pub const LEFT_OUT: &str = "acknowledged without being accepted";
+
+/// The lowest pool difficulty a rental runs at. A pool that sets less takes the
+/// rig's shares for next to nothing. It is a difficulty of 1 with room for the
+/// pools that define that target slightly easier (`0x00000000FFFF_FFFF…`).
+const MIN_RENTAL_DIFFICULTY: f64 = 0.999;
+
+/// Why such a pool is left.
+pub const TOO_EASY: &str = "a pool difficulty below 1";
+
+/// Why a pool is left that ends such connections.
+pub const HANGS_UP: &str = "connections that end right after the login";
+
+/// A connection that ends sooner than this after the login was of no use: its
+/// pool counts as failed, not just as dropped.
+pub const SHORT_LIVED: Duration = Duration::from_secs(30);
+
+/// Whether a share billed at `billed` shows a pool the session must leave. A
+/// seller's own pool may be as easy as the seller likes: nobody is billed.
+pub fn pays_nothing(routing: &Routing, billed: f64) -> bool {
+    routing.order_id().is_some() && billed < MIN_RENTAL_DIFFICULTY
 }
 
 /// Rolling window of measured-share difficulty → hashrate estimate.
@@ -491,5 +583,40 @@ mod pool_url_tests {
         ] {
             assert!(normalize_pool_url(bad).is_err(), "{bad:?} must be refused");
         }
+    }
+}
+
+#[cfg(test)]
+mod unanswered_tests {
+    use super::*;
+
+    fn queue(seqs: &[u32]) -> Unanswered<usize> {
+        seqs.iter().enumerate().map(|(i, s)| (*s, i)).collect()
+    }
+
+    #[test]
+    fn an_ack_takes_everything_up_to_the_share_it_names() {
+        let mut q = queue(&[1, 2, 3, 4]);
+        assert_eq!(take_acked(&mut q, 3, 3), [0, 1, 2]);
+        assert_eq!(q.len(), 1);
+        // Shares the pool leaves out of its count are settled by it too.
+        let mut q = queue(&[1, 2, 3, 4]);
+        assert_eq!(take_acked(&mut q, 3, 2), [0, 1, 2]);
+    }
+
+    #[test]
+    fn an_ack_that_names_no_waiting_share_takes_the_oldest() {
+        let mut q = queue(&[5, 6, 7]);
+        assert_eq!(take_acked(&mut q, 0, 2), [0, 1]);
+        assert_eq!(take_acked(&mut q, 0, 9), [2], "never more than was sent");
+    }
+
+    #[test]
+    fn an_ack_bills_no_more_shares_than_counted_and_sent() {
+        assert_eq!(acked_work(vec![10.0, 30.0], 2), (40.0, 2, 0));
+        assert_eq!(acked_work(vec![30.0, 10.0], 1), (10.0, 1, 1));
+        assert_eq!(acked_work(vec![10.0], 5), (10.0, 1, 0));
+        assert_eq!(acked_work(vec![], 5), (0.0, 0, 0));
+        assert_eq!(acked_work(vec![10.0], 0), (0.0, 0, 1));
     }
 }

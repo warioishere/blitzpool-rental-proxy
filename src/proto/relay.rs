@@ -36,7 +36,10 @@ use tracing::{debug, info, warn};
 use super::sv1::{self, PoolConn, RpcMessage};
 use super::ProxyContext;
 use crate::control::{AnySession, SessionStatus};
-use crate::session::{Delivery, Routing, UpstreamTarget};
+use crate::session::{
+    acked_work, await_answer, pays_nothing, take_acked, take_one, Delivery, Routing, Unanswered,
+    UpstreamTarget, HANGS_UP, LEFT_OUT, SHORT_LIVED, TOO_EASY,
+};
 use crate::share_gate::{Sv1Gate, Verdict};
 
 // Translation path (combo 3: SV1 miner ↔ SV2 buyer pool).
@@ -75,7 +78,7 @@ enum ReconnectHint {
         worker: String,
     },
     /// A rental: the order's primary, or its fallback when the primary is
-    /// unreachable, for the order's worker.
+    /// of no use, for the order's worker.
     Order(String),
 }
 
@@ -126,12 +129,25 @@ struct ActiveUpstream {
     writer: JoinHandle<()>,
 }
 
+/// A request of the miner's on its way to the pool.
+struct Request {
+    /// The id the miner gave it, for the answer.
+    id: Option<Value>,
+    /// What it is billed at when accepted, for a share.
+    billed: Option<f64>,
+}
+
+/// The first id for a miner's request, above those of the proxy's own handshake.
+const FIRST_REQUEST_ID: u32 = 10;
+
 struct Inner {
     active: ActiveUpstream,
     generation_counter: u64,
-    current_difficulty: f64,
-    /// submit id (serialized) → (generation, difficulty) for hashrate credit.
-    pending: HashMap<String, (u64, f64)>,
+    /// The miner's requests the active upstream has not answered, under the id
+    /// each was sent with.
+    pending: Unanswered<Request>,
+    /// The id for the miner's next request to an upstream.
+    next_request_id: u32,
     delivery: Delivery,
     routing: Routing,
     default_target: UpstreamTarget,
@@ -146,17 +162,16 @@ struct Inner {
     /// `mining.subscribe` reply and re-pushed via `set_extranonce` on a switch.
     extranonce1: String,
     extranonce2_size: u32,
-    /// True when the active upstream is an SV2 pool reached via translation (the
-    /// buyer pool speaks SV2 behind this SV1 miner). Then jobs/shares are
-    /// converted and per-submit accounting is driven by the translator, not the
-    /// id-matched `pending` map.
-    translating: bool,
     /// Set once the miner has sent `mining.subscribe` — until then, translated
     /// jobs are stashed as prelude so a job never precedes the subscribe reply.
     subscribed: bool,
     /// True from an upstream's install until its reader ends; see
     /// [`crate::session::live_rental`].
     upstream_alive: bool,
+    /// The rental the handshake picked the first upstream for.
+    handshake_order: Option<String>,
+    /// When the active upstream was installed.
+    installed: Instant,
     /// The worker the active upstream is logged in as. `None` on the bootstrap
     /// handshake's connection, which carries no worker's login (see
     /// [`UpstreamLogin::Bootstrap`]); a session never returns to it.
@@ -168,6 +183,38 @@ struct Inner {
 }
 
 impl Inner {
+    /// The rental the upstream was chosen for. The handshake knows it before the
+    /// miner's authorize routes the session.
+    fn rental(&self) -> Option<&str> {
+        self.routing.order_id().or(self.handshake_order.as_deref())
+    }
+
+    /// Number the miner's request `msg` for the upstream, and wait for its
+    /// answer.
+    fn send_request(&mut self, msg: &mut RpcMessage, billed: Option<f64>) {
+        let id = self.next_request_id;
+        self.next_request_id = id.wrapping_add(1).max(FIRST_REQUEST_ID);
+        let request = Request {
+            id: msg.id.replace(json!(id)),
+            billed,
+        };
+        await_answer(&mut self.pending, id, request);
+    }
+
+    /// Book `shares` accepted shares worth `work`.
+    fn book(&mut self, work: f64, shares: u64, orders: &crate::orders::OrderStore) {
+        let by_gate = self.gate_tracking();
+        self.delivery.book(
+            work,
+            shares,
+            by_gate,
+            &self.routing,
+            self.upstream_alive,
+            &self.label,
+            orders,
+        );
+    }
+
     /// Pass a line bound for the miner through the gate: jobs are tracked, the
     /// pool's difficulty becomes the miner's. `None` drops the line (a
     /// difficulty the miner already has).
@@ -251,15 +298,15 @@ impl Session {
     }
 
     /// Switch onto a rental order's pool: its primary target, then its fallback
-    /// if the primary is unreachable. Errors only if both fail.
+    /// if the primary fails or just did. Errors only if both fail.
     pub async fn switch_to_order(self: &Arc<Self>, order_id: String) -> anyhow::Result<()> {
         let order = self
             .orders
             .get(&order_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("order {order_id} not found"))?;
-        order
-            .connect_with_fallback(|target| self.switch_to(order_id.clone(), target))
+        self.orders
+            .connect(&order, |target| self.switch_to(order_id.clone(), target))
             .await
             .map(drop)
     }
@@ -377,64 +424,48 @@ impl Session {
     /// the miner (a stale-upstream line is dropped). Returns `false` when the
     /// upstream is over: the miner is gone, or the line ends it
     /// ([`RpcMessage::ends_upstream`]).
-    async fn on_upstream_msg(&self, generation: u64, msg: RpcMessage) -> bool {
-        let mut order_credit: Option<(String, f64)> = None;
-        let mut order_reject: Option<(String, String)> = None;
-        let alive = {
-            let mut guard = self.inner.lock().await;
-            let i = &mut *guard;
-            if generation != i.active.generation {
-                return true; // stale upstream (already swapped away)
+    async fn on_upstream_msg(&self, generation: u64, mut msg: RpcMessage) -> bool {
+        let mut guard = self.inner.lock().await;
+        let i = &mut *guard;
+        if generation != i.active.generation {
+            return true; // stale upstream (already swapped away)
+        }
+        if let Some(reason) = msg.ends_upstream() {
+            warn!(worker = %i.label, upstream = %i.active.target.url, reason, "dropping the upstream");
+            i.upstream_alive = false;
+            if let Some(order_id) = i.rental() {
+                self.orders.leave_pool(order_id, &i.active.target, reason);
             }
-            if let Some(reason) = msg.ends_upstream() {
-                warn!(worker = %i.label, upstream = %i.active.target.url, reason, "dropping the upstream");
-                return false;
-            }
-            match msg.method.as_deref() {
-                Some("mining.set_difficulty") => {
-                    if let Some(d) = translate::set_difficulty_from_line(&msg.to_line()) {
-                        i.current_difficulty = d;
+            return false;
+        }
+        // An answer goes back under the miner's own id. A share's is billed when
+        // accepted, else its reason is kept for the rental's pool health.
+        if msg.method.is_none() {
+            if let Some(id) = msg.id.as_ref().and_then(Value::as_u64) {
+                let id = u32::try_from(id).ok();
+                let Some(request) = id.and_then(|id| take_one(&mut i.pending, id)) else {
+                    // Nothing waits for it, and the miner would take the number
+                    // for one of its own.
+                    return true;
+                };
+                msg.id = request.id;
+                match request.billed {
+                    Some(billed) if matches!(&msg.result, Some(Value::Bool(true))) => {
+                        i.book(billed, 1, &self.orders)
                     }
-                }
-                None => {
-                    // A submit response: credit an accepted share (diff-weighted),
-                    // keep a rejected one's reason for the rental's pool health.
-                    let idk = id_key(&msg.id);
-                    let ours = i.pending.remove(&idk).filter(|(g, _)| *g == generation);
-                    if let Some((_, diff)) = ours {
-                        if matches!(&msg.result, Some(Value::Bool(true))) {
-                            if !i.gate_tracking() {
-                                i.delivery.measured(
-                                    diff,
-                                    crate::session::live_rental(&i.routing, i.upstream_alive),
-                                    &self.orders,
-                                );
-                            }
-                            if i.delivery.accepted(diff, 1, &i.label) {
-                                order_credit = i.routing.order_id().map(|o| (o.to_string(), diff));
-                            }
-                        } else {
-                            order_reject = i
-                                .routing
-                                .order_id()
-                                .map(|o| (o.to_string(), msg.reject_reason()));
+                    Some(_) => {
+                        if let Some(order_id) = i.routing.order_id() {
+                            self.orders.note_rejected(order_id, msg.reject_reason());
                         }
                     }
+                    None => {}
                 }
-                _ => {}
             }
-            match i.line_to_miner(msg.to_line()) {
-                Some(line) => i.emit(&self.to_miner, line),
-                None => true,
-            }
-        };
-        if let Some((order_id, diff)) = order_credit {
-            self.orders.add_work(&order_id, diff, 1);
         }
-        if let Some((order_id, reason)) = order_reject {
-            self.orders.note_rejected(&order_id, reason);
+        match i.line_to_miner(msg.to_line()) {
+            Some(line) => i.emit(&self.to_miner, line),
+            None => true,
         }
-        alive
     }
 
     /// Process a line from the miner; sends the (possibly rewritten) line to the
@@ -445,8 +476,15 @@ impl Session {
         {
             let mut guard = self.inner.lock().await;
             let i = &mut *guard;
+            // What the share is billed at if the pool accepts it. Without a job
+            // of its own to go by, that is the current difficulty.
+            let mut billed = 1.0;
             if msg.method.as_deref() == Some("mining.submit") {
-                let verdict = match (i.gate.as_mut(), parse_submit(&msg)) {
+                let submit = parse_submit(&msg);
+                if let Some(g) = &i.gate {
+                    billed = g.billed(submit.as_ref().map_or("", |s| s.job_id.as_str()));
+                }
+                let verdict = match (i.gate.as_mut(), submit) {
                     (Some(g), Some(submit)) => g.check(&submit),
                     (Some(g), None) => g.unplaced(),
                     (None, _) => Verdict::Forward { measured: None },
@@ -478,15 +516,18 @@ impl Session {
                 // Without the pool the share goes nowhere, and must not count
                 // as one the pool left unanswered.
                 Some("mining.submit") if !i.upstream_alive => return,
-                Some("mining.submit") => {
-                    let diff = i.current_difficulty;
-                    let g = i.active.generation;
-                    // Passthrough credits on the id-matched upstream response; the
-                    // SV2 translator credits on SubmitSharesSuccess instead, so it
-                    // must not also leak entries into `pending`.
-                    if !i.translating {
-                        i.pending.insert(id_key(&msg.id), (g, diff));
+                Some("mining.submit") if pays_nothing(&i.routing, billed) => {
+                    warn!(worker = %i.label, upstream = %i.active.target.url, billed, "leaving a rental pool whose difficulty pays nothing");
+                    i.upstream_alive = false;
+                    i.active.reader.abort();
+                    if let Some(order_id) = i.routing.order_id() {
+                        self.orders.leave_pool(order_id, &i.active.target, TOO_EASY);
                     }
+                    let _ = self.died_tx.send(i.active.generation);
+                    return;
+                }
+                Some("mining.submit") => {
+                    i.send_request(&mut msg, Some(billed));
                     i.delivery.submitted(&i.label);
                     submit_order = i.routing.order_id().map(str::to_string);
                     let up_worker = upstream_worker(&i.active.target.user, &i.label);
@@ -522,6 +563,10 @@ impl Session {
                 }
                 _ => {}
             }
+            let is_share = msg.method.as_deref() == Some("mining.submit");
+            if msg.method.is_some() && msg.id.is_some() && !is_share {
+                i.send_request(&mut msg, None);
+            }
             let _ = i.active.to_up.send(msg.to_line());
         }
         if let Some(order_id) = submit_order {
@@ -543,12 +588,6 @@ impl Session {
         i.delivery
             .status(&i.label, &i.routing, &i.active.target.url, "sv1")
     }
-}
-
-fn id_key(id: &Option<Value>) -> String {
-    id.as_ref()
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| "null".into())
 }
 
 // ── upstream establishment (passthrough SV1 or translated SV2) ───────
@@ -575,7 +614,8 @@ pub(crate) fn translate_open_spec() -> crate::proto::sv2::relay::OpenSpec {
 /// caller installs it under the session lock so the new generation is visible
 /// before the reader runs (so the first job is never dropped as stale).
 enum RawUpstream {
-    /// Same protocol as the miner: SV1 lines are forwarded verbatim.
+    /// Same protocol as the miner: SV1 lines are forwarded, requests under
+    /// an id of the proxy's.
     Sv1(PoolConn),
     /// An SV2 buyer pool behind an SV1 miner: an open Extended channel whose jobs
     /// and shares are translated (see [`crate::proto::translate`]). Boxed — the
@@ -692,7 +732,7 @@ impl Session {
         let mut i = self.inner.lock().await;
         i.active.reader.abort();
         i.active.writer.abort();
-        let (to_up, reader, writer, en1, en2, prelude, translating) = match raw {
+        let (to_up, reader, writer, en1, en2, prelude) = match raw {
             RawUpstream::Sv1(conn) => {
                 let (to_up, rx) = mpsc::unbounded_channel::<String>();
                 let writer = spawn_writer(conn.write, rx);
@@ -704,7 +744,6 @@ impl Session {
                     conn.extranonce1,
                     conn.extranonce2_size,
                     conn.prelude,
-                    false,
                 )
             }
             RawUpstream::Sv2(b) => {
@@ -721,7 +760,8 @@ impl Session {
                     ..Default::default()
                 }));
                 let (to_up, rx) = mpsc::unbounded_channel::<String>();
-                let writer = spawn_sv2_translate_writer(write, state.clone(), rx);
+                let writer =
+                    spawn_sv2_translate_writer(self.clone(), generation, write, state.clone(), rx);
                 let reader = spawn_sv2_translate_reader(self.clone(), generation, read, state);
                 (
                     to_up,
@@ -730,7 +770,6 @@ impl Session {
                     extranonce1,
                     extranonce2_size,
                     vec![translate::set_difficulty_to_line(initial_diff)],
-                    true,
                 )
             }
         };
@@ -761,6 +800,10 @@ impl Session {
             .collect();
         i.gate = Some(gate);
         i.upstream_alive = true;
+        i.installed = Instant::now();
+        if i.active.generation > 0 {
+            i.handshake_order = None;
+        }
         i.active = ActiveUpstream {
             generation,
             target,
@@ -771,10 +814,6 @@ impl Session {
         i.routing = routing;
         i.extranonce1 = en1;
         i.extranonce2_size = en2;
-        i.translating = translating;
-        // What an accepted share is worth from here on. A pool that has not
-        // set a difficulty yet is on SV1's default, 1.
-        i.current_difficulty = start_difficulty.unwrap_or(1.0);
         // In-flight submits were sent to the old upstream; their responses won't
         // arrive with the new generation, so drop the orphaned credit entries.
         i.pending.clear();
@@ -800,20 +839,20 @@ impl Session {
 // ── SV2 upstream translator (combo 3): SV1 miner ↔ SV2 buyer pool ────
 
 /// Shared state between the two translate driver tasks: job versions (to rebuild
-/// the SV2 submit version), the sequence counter, and the submit id mapping
-/// (SV2 `sequence_number` → the miner's SV1 submit id, for the result reply).
+/// the SV2 submit version) and the channel. A share's `sequence_number` is the
+/// request id the session gave it.
 #[derive(Default)]
 struct Sv2UpState {
     channel_id: u32,
-    next_seq: u32,
     latest_version: u32,
     job_versions: std::collections::HashMap<u32, u32>,
-    pending_submits: VecDeque<(u32, Option<Value>)>,
 }
 
 /// Translate the miner's SV1 `mining.submit` lines into `SubmitSharesExtended`
 /// frames for the SV2 pool.
 fn spawn_sv2_translate_writer(
+    session: Arc<Session>,
+    generation: u64,
     mut write: crate::proto::sv2::relay::Write,
     state: Arc<Mutex<Sv2UpState>>,
     mut rx: mpsc::UnboundedReceiver<String>,
@@ -826,21 +865,23 @@ fn spawn_sv2_translate_writer(
             if msg.method.as_deref() != Some("mining.submit") {
                 continue; // only shares cross to the SV2 pool
             }
+            let Some(seq) = msg.id.as_ref().and_then(Value::as_u64) else {
+                continue; // the session numbers every share
+            };
+            let seq = seq as u32;
             let Some(submit) = parse_submit(&msg) else {
+                session.translate_rejected(generation, seq, None).await;
                 continue;
             };
-            let (channel_id, seq, job_version) = {
-                let mut s = state.lock().await;
-                let seq = s.next_seq;
-                s.next_seq = s.next_seq.wrapping_add(1);
+            let (channel_id, job_version) = {
+                let s = state.lock().await;
                 let job_version = submit
                     .job_id
                     .parse::<u32>()
                     .ok()
                     .and_then(|j| s.job_versions.get(&j).copied())
                     .unwrap_or(s.latest_version);
-                s.pending_submits.push_back((seq, msg.id.clone()));
-                (s.channel_id, seq, job_version)
+                (s.channel_id, job_version)
             };
             let mask = submit
                 .version_bits
@@ -852,6 +893,7 @@ fn spawn_sv2_translate_writer(
                 Ok(s) => s,
                 Err(e) => {
                     warn!(error = ?e, "sv1→sv2 submit translation failed");
+                    session.translate_rejected(generation, seq, None).await;
                     continue;
                 }
             };
@@ -913,33 +955,21 @@ fn spawn_sv2_translate_reader(
             } else if mt == mining::MESSAGE_TYPE_SET_TARGET {
                 if let Some(t) = parse_set_target(&mut f) {
                     let diff = translate::difficulty_from_target(&t);
-                    if session.set_translate_difficulty(generation, diff).await {
-                        session
-                            .send_or_stash(generation, translate::set_difficulty_to_line(diff))
-                            .await;
-                    }
+                    session
+                        .send_or_stash(generation, translate::set_difficulty_to_line(diff))
+                        .await;
                 }
             } else if mt == mining::MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS {
                 if let Some((last_seq, count)) = parse_submit_success(&mut f) {
-                    session.credit_translate_accepted(generation, count).await;
-                    let ids = {
-                        let mut s = state.lock().await;
-                        drain_acked(&mut s.pending_submits, last_seq)
-                    };
-                    for id in ids {
-                        session.send_submit_result(id, true).await;
-                    }
+                    session
+                        .translate_accepted(generation, last_seq, count)
+                        .await;
                 }
             } else if mt == mining::MESSAGE_TYPE_SUBMIT_SHARES_ERROR {
                 if let Some((seq, code)) = parse_submit_error(&mut f) {
-                    session.note_translate_rejected(generation, code).await;
-                    let id = {
-                        let mut s = state.lock().await;
-                        remove_seq(&mut s.pending_submits, seq)
-                    };
-                    if let Some(id) = id {
-                        session.send_submit_result(id, false).await;
-                    }
+                    session
+                        .translate_rejected(generation, seq, Some(code))
+                        .await;
                 }
             }
         }
@@ -967,26 +997,6 @@ async fn emit_translate_notify(
     }
 }
 
-/// Pop all `(seq, id)` with `seq <= last_seq` (the pool acked them), returning
-/// the miner submit ids to answer `result: true`.
-fn drain_acked(q: &mut VecDeque<(u32, Option<Value>)>, last_seq: u32) -> Vec<Option<Value>> {
-    let mut out = Vec::new();
-    while let Some(&(seq, _)) = q.front() {
-        if seq <= last_seq {
-            out.push(q.pop_front().unwrap().1);
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-/// Remove the entry for `seq` (a rejected share), returning the miner submit id.
-fn remove_seq(q: &mut VecDeque<(u32, Option<Value>)>, seq: u32) -> Option<Option<Value>> {
-    let pos = q.iter().position(|(s, _)| *s == seq)?;
-    Some(q.remove(pos).unwrap().1)
-}
-
 impl Session {
     /// Send a line to the miner, or stash it as prelude if the miner hasn't
     /// subscribed yet (so a job never precedes the subscribe reply). No-op if the
@@ -1001,59 +1011,41 @@ impl Session {
         }
     }
 
-    /// Set the share difficulty implied by the SV2 pool's current target. Returns
-    /// false (and does nothing) if the generation is stale.
-    async fn set_translate_difficulty(&self, generation: u64, diff: f64) -> bool {
+    /// An SV2 pool acknowledged the shares up to `last_seq`, `count` of them as
+    /// accepted: bill them and tell the miner.
+    async fn translate_accepted(&self, generation: u64, last_seq: u32, count: u32) {
         let mut i = self.inner.lock().await;
         if generation != i.active.generation {
-            return false;
+            return;
         }
-        i.current_difficulty = diff;
-        true
-    }
-
-    /// Credit `count` accepted shares (diff-weighted) to the hashrate window and,
-    /// when rented, the order. Generation-guarded.
-    async fn credit_translate_accepted(&self, generation: u64, count: u32) {
-        let credit = {
-            let mut guard = self.inner.lock().await;
-            let i = &mut *guard;
-            if generation != i.active.generation {
-                return;
+        let acked = take_acked(&mut i.pending, last_seq, count);
+        let billed: Vec<f64> = acked.iter().filter_map(|r| r.billed).collect();
+        let (work, shares, left_out) = acked_work(billed, count);
+        i.book(work, shares, &self.orders);
+        if let Some(order_id) = i.routing.order_id() {
+            for _ in 0..left_out {
+                self.orders.note_rejected(order_id, LEFT_OUT.into());
             }
-            let work = i.current_difficulty * count as f64;
-            let shares = count as u64;
-            if !i.gate_tracking() {
-                i.delivery.measured(
-                    work,
-                    crate::session::live_rental(&i.routing, i.upstream_alive),
-                    &self.orders,
-                );
-            }
-            if i.delivery.accepted(work, shares, &i.label) {
-                i.routing.order_id().map(|o| (o.to_string(), work, shares))
-            } else {
-                None
-            }
-        };
-        if let Some((order_id, work, shares)) = credit {
-            self.orders.add_work(&order_id, work, shares);
+        }
+        for share in acked.into_iter().filter(|r| r.billed.is_some()) {
+            self.send_submit_result(share.id, true);
         }
     }
 
-    /// Remember a translated pool's reject reason on the active rental.
-    /// Generation-guarded.
-    async fn note_translate_rejected(&self, generation: u64, reason: String) {
-        let order_id = {
-            let i = self.inner.lock().await;
-            if generation != i.active.generation {
-                return;
-            }
-            i.routing.order_id().map(str::to_string)
-        };
-        if let Some(order_id) = order_id {
-            self.orders.note_rejected(&order_id, reason);
+    /// The share `seq` was not accepted: by the SV2 pool, with its `reason`, or
+    /// without one because it could not be translated and reached no pool.
+    async fn translate_rejected(&self, generation: u64, seq: u32, reason: Option<String>) {
+        let mut i = self.inner.lock().await;
+        if generation != i.active.generation {
+            return;
         }
+        let Some(share) = take_one(&mut i.pending, seq) else {
+            return;
+        };
+        if let (Some(reason), Some(order_id)) = (reason, i.routing.order_id()) {
+            self.orders.note_rejected(order_id, reason);
+        }
+        self.send_submit_result(share.id, false);
     }
 
     /// The upstream of `generation` ended; if it is still the active one, its
@@ -1061,12 +1053,18 @@ impl Session {
     async fn mark_upstream_dead(&self, generation: u64) {
         let mut i = self.inner.lock().await;
         if i.active.generation == generation {
-            i.upstream_alive = false;
+            // Not alive: left already, and counted.
+            let was_alive = std::mem::replace(&mut i.upstream_alive, false);
+            if was_alive && i.installed.elapsed() < SHORT_LIVED {
+                if let Some(order_id) = i.rental() {
+                    self.orders.leave_pool(order_id, &i.active.target, HANGS_UP);
+                }
+            }
         }
     }
 
     /// Answer a miner `mining.submit` with `result: true/false`.
-    async fn send_submit_result(&self, id: Option<Value>, ok: bool) {
+    fn send_submit_result(&self, id: Option<Value>, ok: bool) {
         let reply = if ok {
             RpcMessage::response(id, json!(true))
         } else {
@@ -1215,8 +1213,8 @@ pub async fn handle_seller_miner(
     };
     let (handshake_target, raw, logged_in_as) = match (hint, &hinted_order) {
         (_, Some(order)) => {
-            let (target, raw) = order
-                .connect_with_fallback(|target| {
+            let (target, raw) = orders
+                .connect(order, |target| {
                     let identity = upstream_worker(&target.user, &order.worker);
                     connect(target, Some(identity))
                 })
@@ -1239,7 +1237,7 @@ pub async fn handle_seller_miner(
             (target.clone(), connect(target, None).await?, None)
         }
     };
-    // The order this handshake chose a pool of, with the primary it tried.
+    // The order this handshake chose a pool of, with the primary it had then.
     let handshake_choice = hinted_order.map(|o| (o.id, o.target));
 
     let (to_miner, to_miner_rx) = mpsc::unbounded_channel::<String>();
@@ -1265,8 +1263,8 @@ pub async fn handle_seller_miner(
                 writer: tokio::spawn(async {}),
             },
             generation_counter: 0,
-            current_difficulty: 1.0,
-            pending: HashMap::new(),
+            pending: Unanswered::new(),
+            next_request_id: FIRST_REQUEST_ID,
             delivery: Delivery::new(),
             routing: Routing::Idle,
             default_target: handshake_target.clone(),
@@ -1276,9 +1274,10 @@ pub async fn handle_seller_miner(
             pending_prelude: Vec::new(),
             extranonce1: String::new(),
             extranonce2_size: 0,
-            translating: false,
             subscribed: false,
             upstream_alive: false,
+            handshake_order: handshake_choice.as_ref().map(|(id, _)| id.clone()),
+            installed: Instant::now(),
             logged_in_as,
             gate: None,
         }),
@@ -1673,8 +1672,8 @@ mod tests {
                     writer: spawn_writer(conn.write, up_rx),
                 },
                 generation_counter: 0,
-                current_difficulty: 1.0,
-                pending: HashMap::new(),
+                pending: Unanswered::new(),
+                next_request_id: FIRST_REQUEST_ID,
                 delivery: Delivery::new(),
                 routing: Routing::Idle,
                 default_target: target.clone(),
@@ -1684,9 +1683,10 @@ mod tests {
                 pending_prelude: Vec::new(),
                 extranonce1: String::new(),
                 extranonce2_size: 0,
-                translating: false,
                 subscribed: false,
                 upstream_alive: true,
+                handshake_order: None,
+                installed: Instant::now(),
                 logged_in_as: Some(target.user.clone()),
                 gate: None,
             }),
@@ -1728,8 +1728,22 @@ mod tests {
         {
             let mut i = session.inner.lock().await;
             // Two submits awaiting upstream responses.
-            i.pending.insert("1".into(), (0, 1000.0));
-            i.pending.insert("2".into(), (0, 1000.0));
+            await_answer(
+                &mut i.pending,
+                1,
+                Request {
+                    id: None,
+                    billed: Some(1000.0),
+                },
+            );
+            await_answer(
+                &mut i.pending,
+                2,
+                Request {
+                    id: None,
+                    billed: Some(1000.0),
+                },
+            );
         }
 
         let target_b = UpstreamTarget {
@@ -1776,15 +1790,14 @@ mod tests {
             "mining.submit",
             json!(["acctA.rig", "1", "00000000", "65000000", "00000000"]),
         );
-        session.on_miner_msg(submit).await;
-        let refusal = RpcMessage::refusal(Some(json!(7)), 23, "Low difficulty share");
-        session.on_upstream_msg(0, refusal).await;
-
-        // Enough unanswered submits for the rule to end the rental; its detail
-        // carries the pool's words from the refusal above.
-        session
-            .orders
-            .add_submitted(&order.id, crate::orders::UNACCEPTED_SUBMITS_LIMIT);
+        // Enough rejects for the rule to end the rental; its detail carries the
+        // pool's words.
+        for _ in 0..crate::orders::FIRST_ANSWERS {
+            session.on_miner_msg(submit.clone()).await;
+            let sent_as = session.inner.lock().await.pending.back().unwrap().0;
+            let refusal = RpcMessage::refusal(Some(json!(sent_as)), 23, "Low difficulty share");
+            session.on_upstream_msg(0, refusal).await;
+        }
         session.orders.flush().await;
         let ended = session.orders.take_finished(crate::orders::now_ms()).await;
         assert_eq!(ended.len(), 1);
@@ -2284,6 +2297,73 @@ pub(crate) mod sv2_translate_tests {
         got
     }
 
+    /// The primary takes every login and then ends the connection. Trying it
+    /// first again each time would never get the rental to its fallback.
+    #[tokio::test]
+    async fn a_primary_that_ends_every_connection_leaves_the_rental_to_its_fallback() {
+        use crate::probe::tests::sv1_pool;
+        let worker = "bc1qSELLER.rig1";
+        let (ctx, _) = sv1_proxy_state(&sv1_pool(Sv1Pool::Silent).await).await;
+        let primary = sv1_pool(Sv1Pool::Says(
+            r#"{"id":null,"method":"client.reconnect","params":[]}"#,
+        ))
+        .await;
+        let fallback = sv1_pool(Sv1Pool::Silent).await;
+        ctx.orders
+            .create(worker.into(), primary, Some(fallback.clone()), 0, 1.0, 0.0)
+            .await
+            .unwrap();
+        let registry = ctx.registry.clone();
+        let proxy_addr = spawn_sv1_proxy(ctx).await;
+        // An address of its own: a hint left by another test's miner would
+        // send this one's handshake elsewhere.
+        let from = "127.0.0.50".parse().unwrap();
+        let mut miner = MockSv1Miner::connect_from(proxy_addr, from).await;
+        login_sv1(&mut miner, worker, true).await;
+        await_sv1_closed(&mut miner).await;
+        let mut miner = MockSv1Miner::connect_from(proxy_addr, from).await;
+        login_sv1(&mut miner, worker, true).await;
+        await_rented_on(&registry, worker, &fallback.url).await;
+    }
+
+    /// The same for a miner without extranonce support, which meets the primary
+    /// in its handshake, and for a primary that hangs up without a word.
+    #[tokio::test]
+    async fn a_primary_that_hangs_up_after_the_login_leaves_the_rental_to_its_fallback() {
+        use crate::probe::tests::sv1_pool;
+        let worker = "bc1qSELLER.rig1";
+        let (ctx, _) = sv1_proxy_state(&sv1_pool(Sv1Pool::Silent).await).await;
+        let primary = sv1_pool(Sv1Pool::HangsUp).await;
+        let fallback = sv1_pool(Sv1Pool::Silent).await;
+        ctx.orders
+            .create(worker.into(), primary, Some(fallback.clone()), 0, 1.0, 0.0)
+            .await
+            .unwrap();
+        let registry = ctx.registry.clone();
+        let proxy_addr = spawn_sv1_proxy(ctx).await;
+        // An address of its own, for the reconnect hints.
+        let from = "127.0.0.51".parse().unwrap();
+        for _ in 0..6 {
+            let mut miner = MockSv1Miner::connect_from(proxy_addr, from).await;
+            miner
+                .send(r#"{"id":2,"method":"mining.subscribe","params":["miner/1"]}"#)
+                .await;
+            // Slower than the primary, as a miner a network away is.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let login = json!({"id": 4, "method": "mining.authorize", "params": [worker, "x"]});
+            let _ = miner.write.write_all(format!("{login}\n").as_bytes()).await;
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if let Some(st) = registry.aggregated_status(worker).await {
+                    if st.upstream_url == fallback.url && st.routing == "rented" {
+                        return;
+                    }
+                }
+            }
+        }
+        panic!("the miner never reached the fallback");
+    }
+
     #[tokio::test]
     async fn a_pools_client_reconnect_ends_the_upstream_and_never_reaches_the_miner() {
         let got = lines_until_dropped(
@@ -2291,6 +2371,49 @@ pub(crate) mod sv2_translate_tests {
         )
         .await;
         assert!(!got.iter().any(|l| l.contains("elsewhere")), "{got:?}");
+    }
+
+    const TINY: &str = r#"{"id":null,"method":"mining.set_difficulty","params":[0.000001]}"#;
+
+    /// Mine one share on a pool that sets a tiny difficulty after the login;
+    /// whether the proxy then drops the miner to leave that pool.
+    async fn dropped_on_a_tiny_difficulty(rented: bool) -> bool {
+        use crate::probe::tests::sv1_pool;
+        let worker = "bc1qSELLER.rig1";
+        let (ctx, _) = sv1_proxy_state(&sv1_pool(Sv1Pool::Silent).await).await;
+        let pool = sv1_pool(Sv1Pool::Says(TINY)).await;
+        if rented {
+            let order = ctx.orders.create(worker.into(), pool, None, 0, 1.0, 0.0);
+            order.await.unwrap();
+        } else {
+            let rig = crate::store::Rig {
+                default_pool: pool,
+                ..Default::default()
+            };
+            ctx.sellers.set(worker.into(), rig).await.unwrap();
+        }
+        let proxy_addr = spawn_sv1_proxy(ctx).await;
+        let mut miner = MockSv1Miner::connect(proxy_addr).await;
+        login_sv1(&mut miner, worker, true).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let params = json!([worker, "1", "00000000", "65000000", "00000000"]);
+        let submit = json!({"id": 10, "method": "mining.submit", "params": params});
+        miner.send(&submit.to_string()).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(Some(_)) = miner.lines.next_line().await {}
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_rental_leaves_a_pool_whose_difficulty_pays_nothing() {
+        assert!(dropped_on_a_tiny_difficulty(true).await);
+    }
+
+    #[tokio::test]
+    async fn a_seller_may_mine_at_any_difficulty() {
+        assert!(!dropped_on_a_tiny_difficulty(false).await);
     }
 
     #[tokio::test]
@@ -2324,6 +2447,77 @@ pub(crate) mod sv2_translate_tests {
             assert!(res.is_err());
             assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
+    }
+
+    /// Shares found on the job a pool sent at difficulty 1000, submitted after
+    /// it went to 4000 under `ids`, two of them in flight at a time: what the
+    /// order is billed.
+    async fn billed_on_a_raising_pool(ids: [i64; 2]) -> (u64, f64) {
+        let share = |id: i64| {
+            let params = json!(["bc1qSELLER.rig1", "1", "00000000", "65000000", "00000000"]);
+            json!({"id": id, "method": "mining.submit", "params": params})
+        };
+        billed_for(ids.map(share)).await
+    }
+
+    /// What an order on a [`Sv1Pool::Raises`] is billed for the miner's
+    /// `requests`. Each must be answered under the id the miner gave it.
+    async fn billed_for(requests: [Value; 2]) -> (u64, f64) {
+        use crate::probe::tests::sv1_pool;
+        let worker = "bc1qSELLER.rig1";
+        let (ctx, _) = sv1_proxy_state(&sv1_pool(Sv1Pool::Silent).await).await;
+        let orders = ctx.orders.clone();
+        let pool = sv1_pool(Sv1Pool::Raises).await;
+        let order = orders
+            .create(worker.into(), pool, None, 0, 1.0, 0.0)
+            .await
+            .unwrap();
+        let proxy_addr = spawn_sv1_proxy(ctx).await;
+        let mut miner = MockSv1Miner::connect(proxy_addr).await;
+        login_sv1(&mut miner, worker, true).await;
+        miner.read_method("mining.notify").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for request in &requests {
+            miner.send(&request.to_string()).await;
+        }
+        for request in &requests {
+            miner.read_response(request["id"].as_i64().unwrap()).await;
+        }
+        orders.flush().await;
+        let o = orders.get(&order.id).await.unwrap().unwrap();
+        (o.accepted_shares, o.delivered_work.round())
+    }
+
+    #[tokio::test]
+    async fn an_sv1_share_is_billed_at_its_jobs_difficulty() {
+        assert_eq!(billed_on_a_raising_pool([10, 11]).await, (2, 2000.0));
+    }
+
+    /// Pools that read a job id as a number take it in other spellings too.
+    #[tokio::test]
+    async fn a_misspelled_job_id_does_not_raise_the_bill() {
+        let share = |id: i64, job: Value, extra: &[Value]| {
+            let mut params = vec![json!("bc1qSELLER.rig1"), job];
+            params.extend(["00000000", "65000000", "00000000"].map(Value::from));
+            params.extend_from_slice(extra);
+            json!({"id": id, "method": "mining.submit", "params": params})
+        };
+        let surplus = [json!("1fffe000"), json!("surplus")];
+        let requests = [share(4, json!("01"), &[]), share(5, json!("1"), &surplus)];
+        assert_eq!(billed_for(requests).await, (2, 2000.0));
+    }
+
+    #[tokio::test]
+    async fn another_requests_answer_does_not_bill_a_share_with_its_id() {
+        let params = json!(["bc1qSELLER.rig1", "1", "00000000", "65000000", "deadbeef"]);
+        let bad_share = json!({"id": 5, "method": "mining.submit", "params": params});
+        let suggest = json!({"id": 5, "method": "mining.suggest_difficulty", "params": [9000]});
+        assert_eq!(billed_for([suggest, bad_share]).await, (0, 0.0));
+    }
+
+    #[tokio::test]
+    async fn sv1_shares_under_one_request_id_are_each_billed() {
+        assert_eq!(billed_on_a_raising_pool([4, 4]).await, (2, 2000.0));
     }
 
     #[tokio::test]

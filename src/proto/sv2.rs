@@ -4,8 +4,8 @@
 //!
 //! The proxy is the Noise responder to the miner and the Noise initiator to
 //! each upstream pool. It mirrors the miner's channel type (Standard or
-//! Extended) onto the upstream and forwards jobs and shares with only the
-//! `channel_id` rewritten; several same-rig miners can share one upstream.
+//! Extended) onto the upstream and forwards jobs and shares with only their
+//! numbers (channel, sequence) rewritten; several same-rig miners can share one upstream.
 //! An SV1 upstream is reached through [`crate::proto::translate`].
 //!
 //! The SV2 stack comes from the upstream stratum-mining git repositories

@@ -606,3 +606,42 @@ fn an_unparsable_sv1_submit_counts_toward_the_share_rate() {
     );
     assert_eq!(g.gate.vardiff.shares_since_last_update, 2);
 }
+
+#[test]
+fn a_share_is_billed_at_the_easier_of_its_jobs_and_the_current_pool_target() {
+    let mut g = gate();
+    g.set_upstream_target(&harder_up());
+    assert_eq!(g.billed(1), diff(up()), "the job came with the easier one");
+    g.on_extended_job(job(2));
+    g.on_prev_hash(prev_hash(2));
+    assert_eq!(g.billed(2), diff(harder_up()));
+    g.set_upstream_target(&up());
+    assert_eq!(g.billed(2), diff(up()), "the pool eased it since");
+    g.set_upstream_target(&harder_up());
+    assert_eq!(g.billed(99), diff(up()), "unknown: the easiest it may be");
+}
+
+#[test]
+fn a_future_job_takes_the_targets_in_force_when_it_is_activated() {
+    // SV2 Mining Protocol / SetTarget: the target applies to jobs "already
+    // received with flag future_job=true" as well.
+    let mut g = gate();
+    g.on_extended_job(job(2));
+    g.set_upstream_target(&harder_up());
+    g.on_prev_hash(prev_hash(2));
+    assert_eq!(g.billed(2), diff(harder_up()));
+}
+
+#[test]
+fn a_job_sent_before_the_first_difficulty_is_billed_at_that_difficulty() {
+    let mut g = ShareGate::extended(PREFIX.to_vec(), 4, None, &[0xff; 32], 0.0);
+    g.on_extended_job(job(1));
+    g.on_prev_hash(prev_hash(1));
+    assert_eq!(g.billed(1), 1.0, "SV1's default");
+    g.set_upstream_target(&translate::target_from_difficulty(4096.0));
+    assert_eq!(g.billed(1), 4096.0);
+    g.set_upstream_target(&translate::target_from_difficulty(9000.0));
+    assert_eq!(g.billed(1), 4096.0, "a later raise is for later jobs");
+    g.set_upstream_target(&translate::target_from_difficulty(1000.0));
+    assert_eq!(g.billed(1), 1000.0);
+}

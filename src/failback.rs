@@ -3,9 +3,9 @@
 //! Failback: a rental mining on its fallback pool goes back to its primary
 //! once the primary passes the pool probe again.
 //!
-//! The relays connect a rental's primary first and its fallback only when the
-//! primary fails, so the move back is a reconnect: the miners' fresh
-//! handshakes try the primary first, as every operator pool change does.
+//! The relays connect a rental's primary first, unless it failed moments ago
+//! ([`OrderStore::connect`]), so the move back is a reconnect: the miners'
+//! fresh handshakes try the primary first, as every operator pool change does.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -190,6 +190,7 @@ impl Failback {
             }
             track.passes = 0;
             track.moved = true;
+            orders.primary_works(&order.id);
             let reconnected =
                 crate::control::reconnect_worker(registry, sv2_rigs, &order.worker).await;
             info!(order = %order.id, worker = %order.worker, primary = %order.target.url, reconnected, "primary pool back: moving the rental off its fallback");

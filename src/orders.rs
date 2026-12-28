@@ -10,10 +10,10 @@
 //! when the worker becomes known) and finished orders are ended after a
 //! restart. Measured delivered work (the billing basis) is accumulated here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -65,11 +65,13 @@ pub enum EndReason {
     Budget,
     /// Cancelled through the API.
     Cancelled,
-    /// The buyer's pool accepted none of [`UNACCEPTED_SUBMITS_LIMIT`] shares,
-    /// or, after it accepted some, rejected [`REJECTS_IN_A_ROW_LIMIT`] in a row.
+    /// The buyer's pool does not take the rig's work: it rejected its first
+    /// [`FIRST_ANSWERS`] shares, or for [`PATIENCE_MS`] rejected most of them or
+    /// answered none.
     PoolRejectsShares,
     /// The buyer's pool connection dropped [`UNACCEPTED_DROPS_LIMIT`] times
-    /// before it accepted a single share.
+    /// before it accepted a single share, or the proxy had to leave it that often
+    /// over [`PATIENCE_MS`] without one.
     PoolConnectionUnstable,
 }
 
@@ -97,35 +99,137 @@ impl EndReason {
     }
 }
 
-/// Shares submitted on a rental, none of them accepted, after which the
-/// buyer's pool is judged unable to take this rig's work and the rental ends.
-pub const UNACCEPTED_SUBMITS_LIMIT: u64 = 30;
-/// Shares the buyer's pool rejected in a row after it had accepted some, after
-/// which the rental ends: a pool that takes shares and then stops (a blocked
-/// worker, a changed login). Counted on rejects the pool sends, one per share,
-/// so a pool that acknowledges accepted shares in batches, and silence during
-/// an outage, never add to it.
-pub const REJECTS_IN_A_ROW_LIMIT: u64 = 30;
+/// A buyer's pool that rejects this many shares before it accepted one cannot
+/// take the rig's work, and the rental ends.
+pub const FIRST_ANSWERS: usize = 30;
+/// A pool that rejected more than half of its last `ANSWER_WINDOW` answers, and
+/// kept it that way for [`PATIENCE_MS`], does not take the rig's work either,
+/// whether it stopped accepting (a blocked worker, a changed login) or accepts
+/// a share now and then.
+///
+/// The rules judge answers. A pool that acknowledges in batches, or an outage,
+/// leaves shares unanswered for a while and rejects none of them.
+pub const ANSWER_WINDOW: usize = 200;
+/// How long a pool may misbehave before the rental ends. Only time in which it
+/// does counts (see [`Stretch`]). A pool that stalled rejects the shares queued
+/// meanwhile all at once, their jobs being gone, and is fine after that.
+///
+/// Leaving shares without a single answer counts from [`ANSWER_WINDOW`] shares
+/// on, far more than a pool acknowledges at once on the few channels of a rig:
+/// one that answers nothing may be taking the work for free.
+pub const PATIENCE_MS: i64 = 30 * 60 * 1000;
+/// The longest gap between two events that still counts as one stretch.
+const GAP_MS: i64 = 5 * 60 * 1000;
+
+/// How long something has gone on, as the time between its events. A longer
+/// pause than [`GAP_MS`], with the rig off or the pool away, does not count.
+#[derive(Default, Clone)]
+struct Stretch {
+    ms: i64,
+    last: Option<i64>,
+}
+
+impl Stretch {
+    fn goes_on(&mut self, now: i64) {
+        let gap = self.last.map_or(0, |last| now - last);
+        self.ms += gap.clamp(0, GAP_MS);
+        self.last = Some(now);
+    }
+}
+/// How long after a primary failed its rental the fallback is tried first.
+/// Shorter than the failback takes to find the primary working.
+const FAILED_POOL: Duration = Duration::from_secs(60);
 /// Upstream drops on a rental, with no share accepted, after which the rental
 /// ends.
 pub const UNACCEPTED_DROPS_LIMIT: u32 = 10;
 
-/// What the relays saw of a rental's pool beyond the share counters: how often
-/// its connection dropped, the last reason it gave for rejecting a share, and
-/// how many it rejected since it last accepted one. In memory only; a restart
-/// starts the counts over.
+/// What the relays saw of a rental's pool beyond the share counters. In memory
+/// only; a restart starts the counts over.
 #[derive(Default, Clone)]
 struct PoolHealth {
     drops: u32,
     last_reject: Option<String>,
-    /// Shares the pool rejected since it last accepted one.
-    rejects_since_accept: u64,
-    /// The order's accepted and submitted share counts when its pools were
-    /// last replaced; zero for an order still on the pools it was created
-    /// with. The pool rules judge the counts above these, so the current pools
-    /// answer for their own shares only.
+    /// The pool's last answers, at most [`ANSWER_WINDOW`], oldest first: was
+    /// the share rejected.
+    answers: VecDeque<bool>,
+    /// Rejects while more than half of a full window was rejected.
+    rejecting: Stretch,
+    /// Shares sent since the pool last answered one.
+    unanswered: u64,
+    sending: Stretch,
+    /// How often the proxy left the pool since it last accepted a share, and
+    /// why it last did.
+    left: u32,
+    leaving: Stretch,
+    left_because: &'static str,
+    /// The order's accepted share count when its pools were last replaced; zero
+    /// for an order still on the pools it was created with. Shares above it are
+    /// the current pools' own.
     accepted_before: u64,
-    submitted_before: u64,
+}
+
+impl PoolHealth {
+    /// The pool answered `shares` shares.
+    fn answered(&mut self, shares: u64, rejected: bool, now: i64) {
+        for _ in 0..shares.min(ANSWER_WINDOW as u64) {
+            if self.answers.len() == ANSWER_WINDOW {
+                self.answers.pop_front();
+            }
+            self.answers.push_back(rejected);
+        }
+        if self.answers.len() < ANSWER_WINDOW || 2 * self.rejects() <= ANSWER_WINDOW {
+            self.rejecting = Stretch::default();
+        } else if rejected {
+            self.rejecting.goes_on(now);
+        } else {
+            self.rejecting.last = Some(now);
+        }
+        self.unanswered = 0;
+        self.sending = Stretch::default();
+        if !rejected {
+            self.left = 0;
+            self.leaving = Stretch::default();
+        }
+    }
+
+    /// `shares` shares went out to the pool.
+    fn sent(&mut self, shares: u64, now: i64) {
+        self.unanswered += shares;
+        self.sending.goes_on(now);
+    }
+
+    /// The proxy left the pool because of `why`.
+    fn left(&mut self, why: &'static str, now: i64) {
+        self.left += 1;
+        self.leaving.goes_on(now);
+        self.left_because = why;
+    }
+
+    fn rejects(&self) -> usize {
+        self.answers.iter().filter(|rejected| **rejected).count()
+    }
+
+    /// Why the pool does not take the rig's work, if it does not. `accepted`
+    /// is what it accepted of this order in total.
+    fn refuses_work(&self, accepted: u64) -> Option<String> {
+        let (answers, rejects) = (self.answers.len(), self.rejects());
+        let first = accepted == 0 && answers >= FIRST_ANSWERS && rejects == answers;
+        let most = self.rejecting.ms >= PATIENCE_MS;
+        if first || most {
+            let reason = self.last_reject.as_deref().unwrap_or("no reason given");
+            return Some(format!(
+                "{rejects} of the last {answers} shares rejected; pool said: {reason}"
+            ));
+        }
+        let silent = self.unanswered >= ANSWER_WINDOW as u64 && self.sending.ms >= PATIENCE_MS;
+        silent.then(|| {
+            format!(
+                "{} shares sent over {} minutes, none answered by the pool",
+                self.unanswered,
+                self.sending.ms / 60_000
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,9 +237,8 @@ pub struct Order {
     pub id: String,
     pub worker: String,
     pub target: UpstreamTarget,
-    /// Optional fallback pool: if the proxy can't reach `target` (offline at the
-    /// switch, or it drops mid-rental), it routes the rented hashrate here
-    /// instead. Either protocol; the proxy translates when it differs from the
+    /// Optional fallback pool: while `target` cannot be reached or is of no use
+    /// (see [`OrderStore::connect`]), the rented hashrate goes here instead. Either protocol; the proxy translates when it differs from the
     /// rig's.
     #[serde(default)]
     pub fallback: Option<UpstreamTarget>,
@@ -210,29 +313,6 @@ impl Order {
         }
     }
 
-    /// Run `connect` against the order's pool, then against its fallback pool
-    /// when the primary fails. Returns the pool that took the connection and
-    /// what `connect` returned for it.
-    pub async fn connect_with_fallback<F, Fut, T>(
-        &self,
-        mut connect: F,
-    ) -> anyhow::Result<(UpstreamTarget, T)>
-    where
-        F: FnMut(UpstreamTarget) -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<T>>,
-    {
-        let primary_err = match connect(self.target.clone()).await {
-            Ok(t) => return Ok((self.target.clone(), t)),
-            Err(e) => e,
-        };
-        let Some(fallback) = &self.fallback else {
-            return Err(primary_err);
-        };
-        warn!(order = %self.id, error = %primary_err, "primary buyer pool unreachable — using fallback");
-        let t = connect(fallback.clone()).await?;
-        Ok((fallback.clone(), t))
-    }
-
     /// Is `pool` one of this order's pools (its primary or its fallback)?
     pub fn uses_pool(&self, pool: &UpstreamTarget) -> bool {
         self.target == *pool || self.fallback.as_ref() == Some(pool)
@@ -244,10 +324,9 @@ impl Order {
     }
 
     /// Why this active order must end now, if it must. Deadline and budget come
-    /// first. Before the pool accepted a share, the pool rules judge submits
-    /// and drops; after, only a run of rejects the pool itself sends, so a
-    /// delivering rental is never ended by them. "The pool" is the order's
-    /// current pools: shares counted before they were set are left out.
+    /// first, then the order's current pools: whether they take the rig's work
+    /// ([`PoolHealth::refuses_work`]), and whether a connection to them is of
+    /// use.
     fn end_cause(&self, health: &PoolHealth, now: i64) -> Option<(EndReason, Option<String>)> {
         if self.until_ms > 0 && self.until_ms <= now {
             return Some((EndReason::Deadline, None));
@@ -256,35 +335,20 @@ impl Order {
             return Some((EndReason::Budget, None));
         }
         let accepted = self.accepted_shares.saturating_sub(health.accepted_before);
-        let submitted = self
-            .submitted_shares
-            .saturating_sub(health.submitted_before);
-        if accepted > 0 {
-            if health.rejects_since_accept >= REJECTS_IN_A_ROW_LIMIT {
-                let reason = health.last_reject.as_deref().unwrap_or("no reason given");
-                let detail = format!(
-                    "{} shares rejected in a row after the pool had accepted some; pool said: {reason}",
-                    health.rejects_since_accept
-                );
-                return Some((EndReason::PoolRejectsShares, Some(detail)));
-            }
-            return None;
-        }
-        if submitted >= UNACCEPTED_SUBMITS_LIMIT {
-            let detail = match &health.last_reject {
-                Some(reason) => {
-                    format!("{submitted} shares submitted, none accepted; pool said: {reason}")
-                }
-                None => {
-                    format!("{submitted} shares submitted, none accepted; the pool did not answer")
-                }
-            };
+        if let Some(detail) = health.refuses_work(accepted) {
             return Some((EndReason::PoolRejectsShares, Some(detail)));
         }
-        if health.drops >= UNACCEPTED_DROPS_LIMIT {
+        if accepted == 0 && health.drops >= UNACCEPTED_DROPS_LIMIT {
             let detail = format!(
                 "pool connection dropped {} times before a share was accepted",
                 health.drops
+            );
+            return Some((EndReason::PoolConnectionUnstable, Some(detail)));
+        }
+        if health.left >= UNACCEPTED_DROPS_LIMIT && health.leaving.ms >= PATIENCE_MS {
+            let detail = format!(
+                "left the pool {} times without an accepted share; last because of {}",
+                health.left, health.left_because
             );
             return Some((EndReason::PoolConnectionUnstable, Some(detail)));
         }
@@ -403,6 +467,9 @@ pub struct OrderStore {
     /// Per-order pool health the share counters do not carry, read by
     /// [`OrderStore::take_finished`].
     health: Mutex<HashMap<String, PoolHealth>>,
+    /// Per order the pool that last failed it, and when; see
+    /// [`OrderStore::note_pool_failed`]. In memory only.
+    failed_pools: Mutex<HashMap<String, (UpstreamTarget, Instant)>>,
     /// Per-order time of the last validated share, see
     /// [`Order::last_share_ms`]. In memory only.
     last_share: Mutex<HashMap<String, i64>>,
@@ -415,6 +482,7 @@ impl OrderStore {
             flushing: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
             health: Mutex::new(HashMap::new()),
+            failed_pools: Mutex::new(HashMap::new()),
             last_share: Mutex::new(HashMap::new()),
         })
     }
@@ -601,9 +669,8 @@ impl OrderStore {
         self.restart_pool_rules(id).await
     }
 
-    /// Start the pool rules over for an active order from its share counts as
-    /// they stand: the rules leave out what it has accepted and submitted so
-    /// far. Returns the order. Buffered accounting is written first.
+    /// Start the pool rules over for an active order: they leave out what its
+    /// pools have done so far. Returns the order. Buffered accounting is written first.
     pub async fn restart_pool_rules(&self, id: &str) -> Result<Option<Order>, sqlx::Error> {
         self.flush().await;
         let Some(order) = self.get(id).await? else {
@@ -614,7 +681,6 @@ impl OrderStore {
                 id.to_string(),
                 PoolHealth {
                     accepted_before: order.accepted_shares,
-                    submitted_before: order.submitted_shares,
                     ..PoolHealth::default()
                 },
             );
@@ -632,17 +698,22 @@ impl OrderStore {
             d.accepted += accepted_shares;
         }
         if accepted_shares > 0 {
-            if let Some(h) = self.health.lock().unwrap().get_mut(id) {
-                h.rejects_since_accept = 0;
-            }
+            let mut h = self.health.lock().unwrap();
+            let e = h.entry(id.to_string()).or_default();
+            e.answered(accepted_shares, false, now_ms());
         }
     }
 
-    /// Buffer submitted shares for an order (for the accept-ratio); written by
+    /// Buffer shares sent to an order's pool (for the accept-ratio); written by
     /// [`OrderStore::flush`]. Hot-path: in-memory only.
     pub fn add_submitted(&self, id: &str, submitted: u64) {
-        let mut p = self.pending.lock().unwrap();
-        p.entry(id.to_string()).or_default().submitted += submitted;
+        {
+            let mut p = self.pending.lock().unwrap();
+            p.entry(id.to_string()).or_default().submitted += submitted;
+        }
+        let mut h = self.health.lock().unwrap();
+        let e = h.entry(id.to_string()).or_default();
+        e.sent(submitted, now_ms());
     }
 
     /// Count a share the rental's pool rejected and remember its reason; the
@@ -651,7 +722,7 @@ impl OrderStore {
         let mut h = self.health.lock().unwrap();
         let e = h.entry(id.to_string()).or_default();
         e.last_reject = Some(reason);
-        e.rejects_since_accept += 1;
+        e.answered(1, true, now_ms());
     }
 
     /// Record that a share for this rental was validated at `at_ms`; see
@@ -660,6 +731,64 @@ impl OrderStore {
         let mut m = self.last_share.lock().unwrap();
         let t = m.entry(id.to_string()).or_insert(at_ms);
         *t = (*t).max(at_ms);
+    }
+
+    /// `pool` failed the order: it could not be connected, or took the login
+    /// and was of no use then. For [`FAILED_POOL`] a connect tries the
+    /// order's fallback first when it was the primary. Without that, a miner
+    /// that waits less than the primary takes to fail, or a primary that fails
+    /// only after the login, never gets to the fallback.
+    pub fn note_pool_failed(&self, id: &str, pool: &UpstreamTarget) {
+        let mut failed = self.failed_pools.lock().unwrap();
+        failed.insert(id.to_string(), (pool.clone(), Instant::now()));
+    }
+
+    /// The proxy leaves `pool`: it took the login and is of no use to the order,
+    /// because of `why`.
+    pub fn leave_pool(&self, id: &str, pool: &UpstreamTarget, why: &'static str) {
+        self.note_pool_failed(id, pool);
+        let mut h = self.health.lock().unwrap();
+        h.entry(id.to_string()).or_default().left(why, now_ms());
+    }
+
+    /// The order's primary was seen working again.
+    pub fn primary_works(&self, id: &str) {
+        self.failed_pools.lock().unwrap().remove(id);
+    }
+
+    /// Run `connect` against the order's pools, the primary first unless it
+    /// just failed, until one takes the connection. Returns that pool and what
+    /// `connect` returned for it.
+    pub async fn connect<F, Fut, T>(
+        &self,
+        order: &Order,
+        mut connect: F,
+    ) -> anyhow::Result<(UpstreamTarget, T)>
+    where
+        F: FnMut(UpstreamTarget) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<T>>,
+    {
+        let failed = {
+            let failed = self.failed_pools.lock().unwrap();
+            failed
+                .get(&order.id)
+                .is_some_and(|(pool, at)| *pool == order.target && at.elapsed() < FAILED_POOL)
+        };
+        let (first, second) = match &order.fallback {
+            Some(fallback) if failed => (fallback, Some(&order.target)),
+            fallback => (&order.target, fallback.as_ref()),
+        };
+        let err = match connect(first.clone()).await {
+            Ok(t) => return Ok((first.clone(), t)),
+            Err(e) => e,
+        };
+        self.note_pool_failed(&order.id, first);
+        let Some(second) = second else {
+            return Err(err);
+        };
+        warn!(order = %order.id, pool = %first.url, error = %format!("{err:#}"), "buyer pool failed; trying the rental's other pool");
+        let t = connect(second.clone()).await?;
+        Ok((second.clone(), t))
     }
 
     /// Count a dropped connection to the rental's pool.
@@ -811,14 +940,16 @@ impl OrderStore {
             .lock()
             .unwrap()
             .retain(|id, _| live.contains(id));
+        self.failed_pools
+            .lock()
+            .unwrap()
+            .retain(|id, _| live.contains(id));
         finished
     }
 }
 
 /// Background task: every 5s, revert sessions whose rental has finished
-/// (deadline reached, prepaid budget consumed, or a pool rule: a pool that
-/// takes none of the rig's shares, or rejects them in a row after it took
-/// some).
+/// (see [`Order::end_cause`]).
 pub fn spawn_expiry(orders: Arc<OrderStore>, registry: Arc<Registry>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
@@ -932,118 +1063,54 @@ mod tests {
         assert_eq!(store.get(&o.id).await.unwrap().unwrap().target, pool);
     }
 
-    #[tokio::test]
-    async fn rejects_from_the_replaced_pool_do_not_count_against_the_new_one() {
-        let store = OrderStore::new(crate::db::test_pool().await);
-        let run = |id: String, replace: bool| {
-            let store = store.clone();
-            async move {
-                store.add_submitted(&id, 1);
-                store.add_work(&id, 1.0, 1);
-                for _ in 0..REJECTS_IN_A_ROW_LIMIT - 1 {
-                    store.note_rejected(&id, "Stale (21)".into());
-                }
-                if replace {
-                    store
-                        .set_pools(&id, &target(), None)
-                        .await
-                        .unwrap()
-                        .unwrap();
-                }
-                store.note_rejected(&id, "Stale (21)".into());
-                store.flush().await;
-            }
-        };
-        let kept = store
-            .create("wk".into(), target(), None, 0, 1.0, 0.0)
+    /// `shares` rejects from the order's pool.
+    fn reject(store: &OrderStore, id: &str, shares: usize) {
+        for _ in 0..shares {
+            store.add_submitted(id, 1);
+            store.note_rejected(id, "Stale (21)".into());
+        }
+    }
+
+    fn accept(store: &OrderStore, id: &str, shares: u64) {
+        store.add_submitted(id, shares);
+        store.add_work(id, shares as f64, shares);
+    }
+
+    async fn order(store: &OrderStore, worker: &str) -> String {
+        store
+            .create(worker.into(), target(), None, 0, 1.0, 0.0)
             .await
-            .unwrap();
-        let replaced = store
-            .create("wr".into(), target(), None, 0, 1.0, 0.0)
-            .await
-            .unwrap();
-        run(kept.id.clone(), false).await;
-        run(replaced.id.clone(), true).await;
-        let ended = store.take_finished(now_ms()).await;
-        assert_eq!(ended.len(), 1, "only the order that kept its pool ends");
-        assert_eq!(ended[0].id, kept.id);
+            .unwrap()
+            .id
+    }
+
+    /// The details of the orders that end at `now`.
+    async fn ended_at(store: &OrderStore, now: i64) -> Vec<String> {
+        store.flush().await;
+        let ended = store.take_finished(now).await;
+        assert!(ended
+            .iter()
+            .all(|o| o.end_reason == Some(EndReason::PoolRejectsShares)));
+        ended.into_iter().map(|o| o.end_detail.unwrap()).collect()
     }
 
     #[tokio::test]
-    async fn the_pool_rules_judge_new_pools_on_their_own_shares() {
+    async fn new_pools_answer_for_their_own_shares_only() {
         let store = OrderStore::new(crate::db::test_pool().await);
-        let other = UpstreamTarget {
-            url: "other:4444".into(),
-            ..target()
-        };
-        // The first pool accepted a share; the new one takes none of a full
-        // limit of submits. Without new pools the accepted share spares the
-        // order.
-        let spared = store
-            .create("w1".into(), target(), None, 0, 1.0, 0.0)
-            .await
-            .unwrap();
-        let silent = store
-            .create("w2".into(), target(), None, 0, 1.0, 0.0)
-            .await
-            .unwrap();
-        // The first pool took none of a nearly full limit of submits; the new
-        // one gets the whole limit again. Without new pools one more ends it.
-        let used_up = store
-            .create("w3".into(), target(), None, 0, 1.0, 0.0)
-            .await
-            .unwrap();
-        let fresh = store
-            .create("w4".into(), target(), None, 0, 1.0, 0.0)
-            .await
-            .unwrap();
-
-        for id in [&spared.id, &silent.id] {
-            store.add_submitted(id, 1);
-            store.add_work(id, 1.0, 1);
-        }
-        for id in [&used_up.id, &fresh.id] {
-            store.add_submitted(id, UNACCEPTED_SUBMITS_LIMIT - 1);
-        }
-        for id in [&silent.id, &fresh.id] {
-            store.set_pools(id, &other, None).await.unwrap().unwrap();
-        }
-        for id in [&spared.id, &silent.id] {
-            store.add_submitted(id, UNACCEPTED_SUBMITS_LIMIT);
-        }
-        for id in [&used_up.id, &fresh.id] {
-            store.add_submitted(id, 1);
-        }
-        store.flush().await;
-
-        let mut ended: Vec<String> = store
-            .take_finished(now_ms())
-            .await
-            .into_iter()
-            .map(|o| o.id)
-            .collect();
-        ended.sort();
-        let mut want = vec![silent.id.clone(), used_up.id.clone()];
-        want.sort();
-        assert_eq!(ended, want);
-        let detail = store
-            .get(&silent.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .end_detail
-            .unwrap();
-        assert!(
-            detail.starts_with(&format!("{UNACCEPTED_SUBMITS_LIMIT} shares submitted")),
-            "the detail counts the new pool's submits only: {detail}"
-        );
-
-        // The new pool's remaining submits still end the order.
-        store.add_submitted(&fresh.id, UNACCEPTED_SUBMITS_LIMIT - 1);
-        store.flush().await;
-        let ended = store.take_finished(now_ms()).await;
-        assert_eq!(ended.len(), 1);
-        assert_eq!(ended[0].id, fresh.id);
+        // Nearly rejected out by the first pool: the new one starts afresh.
+        let id = order(&store, "w1").await;
+        reject(&store, &id, FIRST_ANSWERS - 1);
+        store.set_pools(&id, &target(), None).await.unwrap();
+        reject(&store, &id, FIRST_ANSWERS - 1);
+        assert!(ended_at(&store, now_ms()).await.is_empty());
+        reject(&store, &id, 1);
+        assert_eq!(ended_at(&store, now_ms()).await.len(), 1);
+        // What the first pool accepted does not spare the new one.
+        let id = order(&store, "w2").await;
+        accept(&store, &id, 5);
+        store.set_pools(&id, &target(), None).await.unwrap();
+        reject(&store, &id, FIRST_ANSWERS);
+        assert_eq!(ended_at(&store, now_ms()).await.len(), 1);
     }
 
     #[tokio::test]
@@ -1052,37 +1119,21 @@ mod tests {
         // before the miners are off it. Restarting the rules once they are
         // leaves it out; otherwise it spares a new pool that accepts nothing.
         let store = OrderStore::new(crate::db::test_pool().await);
-        let run = |worker: &'static str, restart: bool| {
-            let store = store.clone();
-            async move {
-                let o = store
-                    .create(worker.into(), target(), None, 0, 1.0, 0.0)
-                    .await
-                    .unwrap();
-                store
-                    .set_pools(&o.id, &target(), None)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                store.add_submitted(&o.id, 1);
-                store.add_work(&o.id, 1.0, 1);
-                if restart {
-                    store.restart_pool_rules(&o.id).await.unwrap().unwrap();
-                }
-                store.add_submitted(&o.id, UNACCEPTED_SUBMITS_LIMIT);
-                o.id
+        for (worker, restart) in [("w1", true), ("w2", false)] {
+            let id = order(&store, worker).await;
+            store.set_pools(&id, &target(), None).await.unwrap();
+            accept(&store, &id, 1);
+            if restart {
+                store.restart_pool_rules(&id).await.unwrap().unwrap();
             }
-        };
-        let restarted = run("w1", true).await;
-        let _spared = run("w2", false).await;
-        store.flush().await;
-        let ended = store.take_finished(now_ms()).await;
-        assert_eq!(ended.len(), 1);
-        assert_eq!(ended[0].id, restarted);
-
-        // An order that is over gets no pool rules.
-        store.restart_pool_rules(&restarted).await.unwrap().unwrap();
-        assert!(!store.health.lock().unwrap().contains_key(&restarted));
+            reject(&store, &id, FIRST_ANSWERS);
+            assert_eq!(ended_at(&store, now_ms()).await.len(), restart as usize);
+            if restart {
+                // An order that is over gets no pool rules.
+                store.restart_pool_rules(&id).await.unwrap().unwrap();
+                assert!(!store.health.lock().unwrap().contains_key(&id));
+            }
+        }
     }
 
     #[tokio::test]
@@ -1273,121 +1324,185 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pool_that_accepts_no_share_ends_the_rental_with_its_reason() {
+    async fn a_pool_that_rejects_its_first_shares_ends_the_rental_with_its_reason() {
         let store = OrderStore::new(crate::db::test_pool().await);
-        let o = store
-            .create("wp".into(), target(), None, 0, 1.0, 0.0)
-            .await
-            .unwrap();
-        store.add_submitted(&o.id, UNACCEPTED_SUBMITS_LIMIT - 1);
-        store.note_rejected(&o.id, "Stale (21)".into());
-        store.flush().await;
-        assert!(
-            store.take_finished(now_ms()).await.is_empty(),
-            "one share short of the limit"
-        );
-
-        store.add_submitted(&o.id, 1);
-        store.flush().await;
-        let ended = store.take_finished(now_ms()).await;
-        assert_eq!(ended.len(), 1);
-        assert_eq!(ended[0].end_reason, Some(EndReason::PoolRejectsShares));
-        let stored = store.get(&o.id).await.unwrap().unwrap();
+        let id = order(&store, "wp").await;
+        reject(&store, &id, FIRST_ANSWERS - 1);
+        assert!(ended_at(&store, now_ms()).await.is_empty(), "one short");
+        reject(&store, &id, 1);
+        let detail = ended_at(&store, now_ms()).await.remove(0);
+        assert!(detail.contains("Stale (21)"), "{detail}");
+        let stored = store.get(&id).await.unwrap().unwrap();
         assert_eq!(stored.status, OrderStatus::Ended);
         assert_eq!(stored.end_reason, Some(EndReason::PoolRejectsShares));
-        assert!(
-            stored.end_detail.as_deref().unwrap().contains("Stale (21)"),
-            "{:?}",
-            stored.end_detail
-        );
-        assert!(store
-            .active_for_worker("wp", now_ms())
-            .await
-            .unwrap()
-            .is_none());
+        assert_eq!(stored.end_detail, Some(detail));
+        let live = store.active_for_worker("wp", now_ms()).await.unwrap();
+        assert!(live.is_none());
+    }
+
+    const MINUTE: i64 = 60 * 1000;
+
+    /// `shares` shares a minute sent for `minutes` from `from` on, the pool
+    /// doing `answer` with each minute's.
+    fn mine(
+        store: &OrderStore,
+        id: &str,
+        (from, minutes): (i64, i64),
+        shares: u64,
+        answer: impl Fn(&mut PoolHealth, i64),
+    ) {
+        let mut h = store.health.lock().unwrap();
+        let h = h.entry(id.to_string()).or_default();
+        for m in 0..minutes {
+            let now = from + m * MINUTE;
+            h.sent(shares, now);
+            answer(h, now);
+        }
     }
 
     #[tokio::test]
-    async fn the_submit_and_drop_rules_spare_a_rental_with_one_accepted_share() {
+    async fn a_burst_of_rejects_after_a_stall_does_not_end_a_delivering_rental() {
+        // A pool that stalled for a quarter of an hour rejects what a fast rig
+        // sent meanwhile, then goes on as before.
         let store = OrderStore::new(crate::db::test_pool().await);
-        // Same counts on both: far past both limits. Only `delivering` has a
-        // share accepted.
-        let delivering = store
-            .create("wa".into(), target(), None, 0, 1.0, 0.0)
-            .await
-            .unwrap();
-        let dead = store
-            .create("wd".into(), target(), None, 0, 1.0, 0.0)
-            .await
-            .unwrap();
-        for id in [&delivering.id, &dead.id] {
-            store.add_submitted(id, 10 * UNACCEPTED_SUBMITS_LIMIT);
-            for _ in 0..10 * UNACCEPTED_DROPS_LIMIT {
-                store.note_upstream_drop(id);
+        let id = order(&store, "wb").await;
+        accept(&store, &id, 5_000);
+        let t = now_ms();
+        mine(&store, &id, (t, 15), 20, |_, _| {});
+        let back = t + 15 * MINUTE;
+        let burst = |h: &mut PoolHealth, now| h.answered(300, true, now);
+        mine(&store, &id, (back, 1), 0, burst);
+        assert!(ended_at(&store, back).await.is_empty());
+        for m in 0..60 {
+            let now = back + m * MINUTE;
+            mine(&store, &id, (now, 1), 20, |h, now| {
+                h.answered(20, false, now)
+            });
+            assert!(ended_at(&store, now).await.is_empty(), "minute {m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn time_without_rejects_does_not_count_against_a_pool() {
+        let store = OrderStore::new(crate::db::test_pool().await);
+        let t = now_ms();
+        // After a burst of rejects one rig is switched off, one goes on slowly,
+        // and one had twenty bad minutes before it moved to a good fallback.
+        let off = order(&store, "w1").await;
+        let slow = order(&store, "w2").await;
+        for id in [&off, &slow] {
+            accept(&store, id, 5_000);
+            let burst = |h: &mut PoolHealth, now| h.answered(160, true, now);
+            mine(&store, id, (t, 1), 0, burst);
+        }
+        let good = |h: &mut PoolHealth, now| h.answered(3, false, now);
+        mine(&store, &slow, (t, 60), 3, good);
+        let moved = order(&store, "w3").await;
+        accept(&store, &moved, 5_000);
+        let bad = |h: &mut PoolHealth, now| h.answered(20, true, now);
+        mine(&store, &moved, (t, 20), 20, bad);
+        mine(&store, &moved, (t + 20 * MINUTE, 40), 3, good);
+        let ended = ended_at(&store, t + 60 * MINUTE).await;
+        assert!(ended.is_empty(), "{ended:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pool_that_mostly_rejects_ends_the_rental() {
+        // One stops accepting, one takes a share now and then.
+        for accepted in [0, 1] {
+            let store = OrderStore::new(crate::db::test_pool().await);
+            let id = order(&store, "ws").await;
+            accept(&store, &id, 5_000);
+            let t = now_ms();
+            let answers = |h: &mut PoolHealth, now| {
+                h.answered(20 - accepted, true, now);
+                if accepted > 0 {
+                    h.answered(accepted, false, now);
+                }
+            };
+            mine(&store, &id, (t, 25), 20, answers);
+            assert!(ended_at(&store, t + 25 * MINUTE).await.is_empty());
+            mine(&store, &id, (t + 25 * MINUTE, 35), 20, answers);
+            assert_eq!(ended_at(&store, t + 60 * MINUTE).await.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pool_that_answers_nothing_ends_the_rental_in_time() {
+        let store = OrderStore::new(crate::db::test_pool().await);
+        let never = order(&store, "w1").await;
+        let stopped = order(&store, "w2").await;
+        accept(&store, &stopped, 5);
+        let t = now_ms();
+        for id in [&never, &stopped] {
+            mine(&store, id, (t, 40), 10, |_, _| {});
+        }
+        let ended = ended_at(&store, t + 40 * MINUTE).await;
+        assert_eq!(ended.len(), 2, "{ended:?}");
+        assert!(ended.iter().all(|d| d.contains("none answered")));
+    }
+
+    #[tokio::test]
+    async fn shares_waiting_for_an_answer_do_not_end_a_healthy_rental() {
+        let store = OrderStore::new(crate::db::test_pool().await);
+        let t = now_ms();
+        // A slow rig on a pool that acknowledges a hundred shares at a time.
+        let batches = order(&store, "w1").await;
+        mine(&store, &batches, (t, 33), 3, |_, _| {});
+        assert!(ended_at(&store, t + 33 * MINUTE).await.is_empty());
+        // A rig that is switched off, or cut off from its pool, with shares open.
+        let off = order(&store, "w2").await;
+        mine(&store, &off, (t, 10), 30, |_, _| {});
+        assert!(ended_at(&store, t + 600 * MINUTE).await.is_empty());
+        mine(&store, &off, (t + 600 * MINUTE, 5), 30, |_, _| {});
+        assert!(ended_at(&store, t + 605 * MINUTE).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pool_that_is_left_again_and_again_ends_the_rental() {
+        // It accepted a share once, so dropped connections alone spare it.
+        let store = OrderStore::new(crate::db::test_pool().await);
+        let t = now_ms();
+        let left = |id: &str, from: i64, minutes: i64, times: u32| {
+            let mut h = store.health.lock().unwrap();
+            let h = h.entry(id.to_string()).or_default();
+            for m in 0..minutes {
+                for _ in 0..times {
+                    h.left("difficulty 0.000001", from + m * MINUTE);
+                }
             }
-        }
-        store.add_work(&delivering.id, 1.0, 1);
+        };
+        let id = order(&store, "wl").await;
+        accept(&store, &id, 1);
+        left(&id, t, 40, 1);
         store.flush().await;
-        let ended = store.take_finished(now_ms()).await;
+        let ended = store.take_finished(t + 40 * MINUTE).await;
         assert_eq!(ended.len(), 1);
-        assert_eq!(ended[0].id, dead.id);
-        assert!(store
-            .active_for_worker("wa", now_ms())
-            .await
-            .unwrap()
-            .is_some());
+        assert_eq!(ended[0].end_reason, Some(EndReason::PoolConnectionUnstable));
+        let detail = ended[0].end_detail.as_deref().unwrap();
+        assert!(detail.contains("difficulty 0.000001"), "{detail}");
+
+        // All miners of a rig sent away at once, and a long outage after it.
+        let once = order(&store, "wo").await;
+        accept(&store, &once, 1);
+        left(&once, t, 1, 50);
+        // An accepted share, on this pool or the fallback, settles it.
+        let settled = order(&store, "ws").await;
+        left(&settled, t, 25, 1);
+        accept(&store, &settled, 1);
+        left(&settled, t + 25 * MINUTE, 25, 1);
+        assert!(ended_at(&store, t + 600 * MINUTE).await.is_empty());
     }
 
     #[tokio::test]
-    async fn a_pool_that_stops_accepting_ends_the_rental_after_a_run_of_rejects() {
-        // The pool took shares, then rejects every one (a blocked worker): the
-        // rental ends once the pool has rejected the limit in a row, and an
-        // accepted share in between starts the count over.
+    async fn dropped_connections_spare_a_rental_with_an_accepted_share() {
         let store = OrderStore::new(crate::db::test_pool().await);
-        let o = store
-            .create("ws".into(), target(), None, 0, 1.0, 0.0)
-            .await
-            .unwrap();
-        store.add_submitted(&o.id, 1);
-        store.add_work(&o.id, 1.0, 1);
-        for _ in 0..REJECTS_IN_A_ROW_LIMIT - 1 {
-            store.note_rejected(&o.id, "Stale (21)".into());
+        let id = order(&store, "wa").await;
+        accept(&store, &id, 1);
+        for _ in 0..10 * UNACCEPTED_DROPS_LIMIT {
+            store.note_upstream_drop(&id);
         }
-        store.add_work(&o.id, 1.0, 1);
-        for _ in 0..REJECTS_IN_A_ROW_LIMIT - 1 {
-            store.note_rejected(&o.id, "Worker banned".into());
-        }
-        store.flush().await;
-        assert!(
-            store.take_finished(now_ms()).await.is_empty(),
-            "an accept in between starts the count over"
-        );
-        store.note_rejected(&o.id, "Worker banned".into());
-        let ended = store.take_finished(now_ms()).await;
-        assert_eq!(ended.len(), 1);
-        assert_eq!(ended[0].end_reason, Some(EndReason::PoolRejectsShares));
-        let detail = store.get(&o.id).await.unwrap().unwrap().end_detail.unwrap();
-        assert!(
-            detail.contains("rejected in a row") && detail.contains("Worker banned"),
-            "{detail}"
-        );
-    }
-
-    #[tokio::test]
-    async fn submits_without_an_answer_never_end_a_delivering_rental() {
-        // A pool that acknowledges accepted shares in batches, or an outage:
-        // many submits, no ack yet, no reject. A rental that already had a
-        // share accepted is not ended by that.
-        let store = OrderStore::new(crate::db::test_pool().await);
-        let o = store
-            .create("wb".into(), target(), None, 0, 1.0, 0.0)
-            .await
-            .unwrap();
-        store.add_submitted(&o.id, 1);
-        store.add_work(&o.id, 1.0, 1);
-        store.add_submitted(&o.id, 10 * REJECTS_IN_A_ROW_LIMIT);
-        store.flush().await;
-        assert!(store.take_finished(now_ms()).await.is_empty());
+        assert!(ended_at(&store, now_ms()).await.is_empty());
     }
 
     #[tokio::test]

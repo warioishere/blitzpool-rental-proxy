@@ -393,8 +393,14 @@ pub(crate) mod tests {
         /// Like `Silent`, accepting every share: difficulty 5000 right after
         /// the subscribe reply, "512" (a string) after each share.
         Retargets,
+        /// Accept the login and close the connection.
+        HangsUp,
         /// Like `Silent`, sending this line some time after the login.
         Says(&'static str),
+        /// Sends a job at difficulty 1000, then difficulty 4000, and accepts
+        /// every share after a moment, except one with the nonce `deadbeef`.
+        /// Answers `mining.suggest_difficulty` with `true`.
+        Raises,
         /// Like `Job`, for a login as `worker` only; refuse any other.
         JobFor {
             worker: String,
@@ -458,9 +464,34 @@ pub(crate) mod tests {
                             json!({"id": id, "result": true, "error": null}),
                             set_difficulty(json!("512"))
                         ),
+                        Some("mining.submit") if matches!(mode, Sv1Pool::Raises) => {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            let good = req["params"][4] != json!("deadbeef");
+                            json!({"id": id, "result": good, "error": null}).to_string()
+                        }
+                        Some("mining.suggest_difficulty") if matches!(mode, Sv1Pool::Raises) => {
+                            json!({"id": id, "result": true, "error": null}).to_string()
+                        }
                         Some("mining.authorize") => match &mode {
+                            Sv1Pool::Raises => {
+                                let job = json!({"id": null, "method": "mining.notify", "params": [
+                                    "1", sv1_prevhash([0; 32]), "0200000001", "ffffffff", [],
+                                    "20000000", "1702f4d5", "65000000", true
+                                ]});
+                                format!(
+                                    "{}\n{}\n{job}\n{}",
+                                    json!({"id": id, "result": true, "error": null}),
+                                    set_difficulty(json!(1000)),
+                                    set_difficulty(json!(4000))
+                                )
+                            }
                             Sv1Pool::JobFor { worker, .. } if req["params"][0] != json!(worker) => json!({"id": id, "result": false, "error": [24, "Unauthorized worker", null]}).to_string(),
                             Sv1Pool::Refuse => json!({"id": id, "result": false, "error": [24, "Unauthorized worker", null]}).to_string(),
+                            Sv1Pool::HangsUp => {
+                                let ok = json!({"id": id, "result": true, "error": null});
+                                let _ = w.write_all(format!("{ok}\n").as_bytes()).await;
+                                return;
+                            }
                             Sv1Pool::Says(line) => {
                                 let ok = json!({"id": id, "result": true, "error": null});
                                 if w.write_all(format!("{ok}\n").as_bytes()).await.is_err() {

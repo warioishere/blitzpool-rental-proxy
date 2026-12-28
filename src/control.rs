@@ -83,7 +83,7 @@ impl AnySession {
         }
     }
 
-    /// Connect a rental order's pool (primary, then fallback) and make it the
+    /// Connect a rental order's pool (see [`crate::orders::OrderStore::connect`]) and make it the
     /// active upstream.
     pub async fn switch_to_order(&self, order_id: String) -> anyhow::Result<()> {
         match self {
@@ -175,7 +175,7 @@ pub async fn reconnect_worker(
 }
 
 /// Per-session supervisor: when the active upstream drops, re-establish it
-/// with capped backoff — the order's pool (primary, then fallback) while
+/// with capped backoff — one of the order's pools while
 /// rented, the seller's idle pool while idle — and then reconnect the miners.
 ///
 /// The reconnect is the same rule every operator path follows: a miner gets a

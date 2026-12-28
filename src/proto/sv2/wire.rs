@@ -6,7 +6,8 @@
 //!
 //! The relay forwards most traffic (jobs, prev-hash, shares, set-target,
 //! set-extranonce) by rewriting only the `channel_id` — which is always the
-//! first 4 little-endian bytes of a channel-scoped payload — and re-emitting the
+//! first 4 little-endian bytes of a channel-scoped payload — and, for shares and
+//! their answers, the sequence number after it, and re-emitting the
 //! already-serialized frame. Only the handshake and channel-open messages are
 //! parsed/built as typed structs.
 
@@ -63,6 +64,14 @@ pub fn read_channel_id(frame: &mut Sv2Frame) -> Option<u32> {
     Some(u32::from_le_bytes([
         payload[0], payload[1], payload[2], payload[3],
     ]))
+}
+
+/// Overwrite the `sequence_number` of a submit, or the (last) one its answer
+/// names: in all of them the second field, after the channel id.
+pub fn rewrite_sequence_number(frame: &mut Sv2Frame, seq: u32) {
+    if let Some(field) = frame.payload().get_mut(4..8) {
+        field.copy_from_slice(&seq.to_le_bytes());
+    }
 }
 
 /// Channel-scoped mining messages carry `channel_id` as their first field, so

@@ -476,7 +476,7 @@ struct PoolsReq {
     /// SV2 only: pool Noise authority public key (base58).
     #[serde(default)]
     authority: Option<String>,
-    /// Optional fallback pool used when the primary `url` is unreachable.
+    /// Optional fallback pool used while the primary `url` is unreachable or of no use.
     /// Empty/absent = no fallback.
     #[serde(default)]
     fallback_url: String,
