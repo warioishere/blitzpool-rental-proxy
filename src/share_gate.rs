@@ -46,7 +46,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use stratum_core::binary_sv2::{Sv2OptionOwned, U256Owned};
-use stratum_core::bitcoin::hashes::hex::FromHex;
+use stratum_core::bitcoin::hashes::hex::DisplayHex;
 use stratum_core::bitcoin::hashes::Hash as _;
 use stratum_core::bitcoin::Target;
 use stratum_core::channels_sv2::client::extended::ExtendedChannel;
@@ -220,12 +220,6 @@ fn hashrate_for(target: Target) -> f32 {
     hash_rate_from_target(t, SHARES_PER_MINUTE as f64).unwrap_or(0.0) as f32
 }
 
-fn prefix(bytes: Vec<u8>) -> ExtranoncePrefix {
-    ExtranoncePrefix::from_wire(bytes).unwrap_or_else(|_| {
-        ExtranoncePrefix::from_wire(Vec::new()).expect("an empty prefix is always valid")
-    })
-}
-
 impl ShareGate {
     /// Gate for an Extended channel: the miner rolls `rollable_extranonce_size`
     /// bytes after `extranonce_prefix`. `upstream_target` is the pool's, or
@@ -238,19 +232,25 @@ impl ShareGate {
         device_max: &[u8],
         nominal_hashrate: f32,
     ) -> Self {
-        let tracker = match ExtendedChannel::new(
-            0,
-            String::new(),
-            prefix(extranonce_prefix),
-            max_target(),
-            nominal_hashrate,
-            true,
-            rollable_extranonce_size,
-            None,
-        ) {
+        let channel = ExtranoncePrefix::from_wire(extranonce_prefix)
+            .map_err(|e| format!("{e:?}"))
+            .and_then(|prefix| {
+                ExtendedChannel::new(
+                    0,
+                    String::new(),
+                    prefix,
+                    max_target(),
+                    nominal_hashrate,
+                    true,
+                    rollable_extranonce_size,
+                    None,
+                )
+                .map_err(|e| format!("{e:?}"))
+            });
+        let tracker = match channel {
             Ok(c) => Tracker::Extended(Box::new(c)),
-            Err(e) => {
-                debug!(error = ?e, "share gate: extended channel not tracked");
+            Err(error) => {
+                debug!(error, "share gate: extended channel not tracked");
                 Tracker::Untracked
             }
         };
@@ -264,17 +264,20 @@ impl ShareGate {
         device_max: &[u8],
         nominal_hashrate: f32,
     ) -> Self {
-        let tracker = Tracker::Standard(Box::new(
-            StandardChannel::new(
-                0,
-                String::new(),
-                prefix(extranonce_prefix),
-                max_target(),
-                nominal_hashrate,
-                None,
-            )
-            .expect("the maximum target is not zero"),
-        ));
+        let channel = ExtranoncePrefix::from_wire(extranonce_prefix)
+            .map_err(|e| format!("{e:?}"))
+            .and_then(|prefix| {
+                let target = max_target();
+                StandardChannel::new(0, String::new(), prefix, target, nominal_hashrate, None)
+                    .map_err(|e| format!("{e:?}"))
+            });
+        let tracker = match channel {
+            Ok(c) => Tracker::Standard(Box::new(c)),
+            Err(error) => {
+                debug!(error, "share gate: standard channel not tracked");
+                Tracker::Untracked
+            }
+        };
         Self::with_tracker(tracker, upstream_target, device_max, nominal_hashrate)
     }
 
@@ -475,12 +478,12 @@ impl ShareGate {
 
     /// The pool moved the channel to a new extranonce prefix.
     pub fn set_extranonce_prefix(&mut self, bytes: Vec<u8>) {
-        let p = prefix(bytes);
-        let res = match &mut self.tracker {
+        let prefix = ExtranoncePrefix::from_wire(bytes).map_err(|e| format!("{e:?}"));
+        let res = prefix.and_then(|p| match &mut self.tracker {
             Tracker::Extended(c) => c.set_extranonce_prefix(p).map_err(|e| format!("{e:?}")),
             Tracker::Standard(c) => c.set_extranonce_prefix(p).map_err(|e| format!("{e:?}")),
             Tracker::Untracked => Ok(()),
-        };
+        });
         if let Err(e) = res {
             // The miner takes it, and hashes what the gate cannot rebuild.
             debug!(error = %e, "share gate: extranonce prefix not taken");
@@ -676,17 +679,36 @@ impl ShareGate {
     }
 }
 
-/// The extranonce of a `mining.set_extranonce` line (`[extranonce1_hex,
-/// extranonce2_size]`).
-fn set_extranonce_from_line(line: &str) -> Option<(Vec<u8>, u16)> {
-    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-    if v.get("method")?.as_str()? != "mining.set_extranonce" {
-        return None;
+/// The extranonce1 every SV1 miner is given, whatever pool it ends up on: a
+/// miner wants one before it names its worker, and so before its pool is known.
+/// One byte is what pools with little to give hand out themselves.
+pub const MINER_EXTRANONCE1: [u8; 1] = [0];
+/// The extranonce2 size every SV1 miner is given.
+pub const MINER_EXTRANONCE2_SIZE: u16 = 4;
+/// The least extranonce2 a pool must leave its miners to serve an SV1 one.
+pub const POOL_EXTRANONCE2_MIN: u16 = MINER_EXTRANONCE1.len() as u16 + MINER_EXTRANONCE2_SIZE;
+
+/// How the extranonce of an SV1 miner lies in the one its pool gave the
+/// connection. The pool's extranonce1 and what is left over of its extranonce2
+/// go to the miner as the end of the coinbase's first part, so the coinbase it
+/// builds is the one the pool will.
+#[derive(Debug, Clone)]
+struct Extranonce {
+    /// The pool's extranonce1, then the padding.
+    in_coinbase: Vec<u8>,
+    /// What the miner's extranonce2 has before it in the pool's.
+    before_rolled: Vec<u8>,
+}
+
+impl Extranonce {
+    /// `None` when the pool leaves too little.
+    fn new(extranonce1: &[u8], extranonce2_size: u16) -> Option<Self> {
+        let padding = vec![0; usize::from(extranonce2_size.checked_sub(POOL_EXTRANONCE2_MIN)?)];
+        Some(Self {
+            in_coinbase: [extranonce1, &padding].concat(),
+            before_rolled: [padding.as_slice(), &MINER_EXTRANONCE1].concat(),
+        })
     }
-    let params = v.get("params")?.as_array()?;
-    let hex = params.first()?.as_str()?;
-    let size = u16::try_from(params.get(1)?.as_u64()?).ok()?;
-    Some((Vec::<u8>::from_hex(hex).ok()?, size))
 }
 
 /// How many SV1 jobs the gate remembers, oldest dropped first.
@@ -715,25 +737,29 @@ pub struct Sv1Gate {
     sent_difficulty: Option<f64>,
     /// The version bits the miner may roll in the jobs to come.
     version_mask: u32,
+    extranonce: Extranonce,
 }
 
 impl Sv1Gate {
-    /// Gate for an SV1 miner mining `extranonce1` + `extranonce2_size` rolled
-    /// bytes, behind a pool target `upstream_target` (`None` until the pool
-    /// sets a difficulty).
+    /// Gate for an SV1 miner on a pool that gave the connection `extranonce1`
+    /// and `extranonce2_size` bytes to roll, behind a pool target
+    /// `upstream_target` (`None` until the pool sets a difficulty). `None` when
+    /// that is less than [`POOL_EXTRANONCE2_MIN`].
     pub fn new(
         extranonce1: &[u8],
         extranonce2_size: u16,
         upstream_target: Option<[u8; 32]>,
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        let extranonce = Extranonce::new(extranonce1, extranonce2_size)?;
+        Some(Self {
             gate: ShareGate::extended(
-                extranonce1.to_vec(),
-                extranonce2_size,
+                [extranonce.in_coinbase.as_slice(), &MINER_EXTRANONCE1].concat(),
+                MINER_EXTRANONCE2_SIZE,
                 upstream_target.as_ref().map(|t| t.as_slice()),
                 &[0xff; 32],
                 0.0,
             ),
+            extranonce,
             job_ids: HashMap::new(),
             job_order: VecDeque::new(),
             job_versions: HashMap::new(),
@@ -741,7 +767,29 @@ impl Sv1Gate {
             prev_hash: None,
             sent_difficulty: None,
             version_mask: translate::VERSION_ROLLING_MASK,
-        }
+        })
+    }
+
+    /// The pool moved the connection to another extranonce: later jobs are for
+    /// that one, and the job state starts over. Returns whether it leaves enough.
+    pub fn set_extranonce(&mut self, extranonce1: &[u8], extranonce2_size: u16) -> bool {
+        let pool = self.gate.upstream_set;
+        let pool = pool.then(|| self.gate.upstream.to_le_bytes());
+        let Some(fresh) = Sv1Gate::new(extranonce1, extranonce2_size, pool) else {
+            return false;
+        };
+        *self = Sv1Gate {
+            gate: fresh.gate.with_device(self.gate.device()),
+            sent_difficulty: self.sent_difficulty,
+            version_mask: self.version_mask,
+            ..fresh
+        };
+        true
+    }
+
+    /// The miner's extranonce2 as the pool wants it.
+    pub fn extranonce2_for_pool(&self, extranonce2: &str) -> String {
+        self.extranonce.before_rolled.to_lower_hex_string() + extranonce2
     }
 
     /// See [`ShareGate::follows`]; `job_id` is the pool's.
@@ -765,36 +813,14 @@ impl Sv1Gate {
         self.gate.billed(id)
     }
 
-    /// This gate for a new upstream: fresh job state, same device estimate.
-    pub fn renewed(&self, fresh: Sv1Gate) -> Sv1Gate {
-        Sv1Gate {
-            gate: fresh.gate.with_device(self.gate.device()),
-            ..fresh
-        }
-    }
-
     /// Process one line on its way to the miner. A `mining.notify` is tracked
-    /// and passed on; a `mining.set_difficulty` is the pool's and becomes a
-    /// line carrying the miner difficulty, or nothing when that did not move;
-    /// a `mining.set_extranonce` restarts the job state on the new extranonce.
+    /// and gets the pool's part of the extranonce; a `mining.set_difficulty` is
+    /// the pool's and becomes a line carrying the miner difficulty, or nothing
+    /// when that did not move.
     pub fn line_to_miner(&mut self, line: String) -> Option<String> {
         if let Some(notify) = translate::notify_from_line(&line) {
             self.on_notify(&notify);
-            return Some(line);
-        }
-        if let Some((extranonce1, extranonce2_size)) = set_extranonce_from_line(&line) {
-            let fresh = Sv1Gate::new(
-                &extranonce1,
-                extranonce2_size,
-                self.gate
-                    .upstream_set
-                    .then(|| self.gate.upstream.to_le_bytes()),
-            );
-            let (sent, mask) = (self.sent_difficulty, self.version_mask);
-            *self = self.renewed(fresh);
-            self.sent_difficulty = sent;
-            self.version_mask = mask;
-            return Some(line);
+            return self.notify_for_miner(&line);
         }
         if let Some(d) = translate::set_difficulty_from_line(&line) {
             self.gate
@@ -802,6 +828,14 @@ impl Sv1Gate {
             return self.difficulty_line();
         }
         Some(line)
+    }
+
+    fn notify_for_miner(&self, line: &str) -> Option<String> {
+        let mut notify: serde_json::Value = serde_json::from_str(line).ok()?;
+        let first_part = notify.get_mut("params")?.get_mut(2)?;
+        let extranonce = self.extranonce.in_coinbase.to_lower_hex_string();
+        *first_part = (first_part.as_str()?.to_string() + &extranonce).into();
+        Some(format!("{notify}\n"))
     }
 
     /// A `set_difficulty` line for the current miner difficulty, unless that is

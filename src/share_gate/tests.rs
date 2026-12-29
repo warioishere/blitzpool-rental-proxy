@@ -8,7 +8,8 @@ use stratum_core::binary_sv2::{Seq0255Owned, Sv2OptionOwned};
 use stratum_core::bitcoin::hashes::{sha256d, Hash};
 use stratum_core::channels_sv2::merkle_root::merkle_root_from_path;
 
-const PREFIX: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd];
+/// Ends in the byte an SV1 miner has as its extranonce1.
+const PREFIX: [u8; 4] = [0xaa, 0xbb, 0xcc, 0x00];
 const ROLLED: [u8; 4] = [0, 0, 0, 1];
 const VERSION: u32 = 0x2000_0000;
 const NTIME: u32 = 0x6500_0000;
@@ -423,10 +424,15 @@ fn submit_line(job_id: &str, nonce: u32) -> client_to_server::Submit {
     client_to_server::Submit::try_from(req).unwrap()
 }
 
+/// A gate on a pool that hands out all of [`PREFIX`] but the miner's byte.
+fn sv1_gate_on(pool: Option<[u8; 32]>) -> Sv1Gate {
+    Sv1Gate::new(&PREFIX[..3], POOL_EXTRANONCE2_MIN, pool).unwrap()
+}
+
 fn sv1_gate() -> (Sv1Gate, String) {
     // The test targets are easier than difficulty 1, below what an SV1
     // difficulty resolves, so the pool target is set as a target.
-    let mut g = Sv1Gate::new(&PREFIX, ROLLED.len() as u16, Some(up()));
+    let mut g = sv1_gate_on(Some(up()));
     g.gate.force_downstream(Target::from_le_bytes(down()));
     let line = notify_line();
     let job_id = translate::notify_from_line(&line).unwrap().job_id;
@@ -463,7 +469,7 @@ fn a_pool_difficulty_set_after_the_handshake_is_the_one_the_miner_hears() {
     // No difficulty in the handshake (the pool sets it after the authorize),
     // no device figure: the miner follows the pool's difficulty when it comes,
     // instead of staying near the protocol's default of 1. Heard once.
-    let mut g = Sv1Gate::new(&PREFIX, 4, None);
+    let mut g = sv1_gate_on(None);
     let pool_line = translate::set_difficulty_to_line(1_000_000.0);
     let first = g.line_to_miner(pool_line.clone()).expect("first is sent");
     let told = translate::set_difficulty_from_line(&first).unwrap();
@@ -487,7 +493,7 @@ fn sv1_lines_are_read_as_pools_send_them() {
 
 #[test]
 fn a_reused_sv1_job_id_survives_its_older_entry_being_evicted() {
-    let mut g = Sv1Gate::new(&PREFIX, 4, Some(up()));
+    let mut g = sv1_gate_on(Some(up()));
     let base: serde_json::Value = serde_json::from_str(&notify_line()).unwrap();
     let with_id = |id: &str, clean: bool| {
         let mut v = base.clone();
@@ -510,7 +516,7 @@ fn a_suggested_difficulty_sizes_the_miner_target_below_the_pool() {
     // A pool at difficulty 1, an SV1 miner that suggests 0.0001: the miner
     // target follows the suggestion, never harder than the pool's.
     let pool = translate::target_from_difficulty(1.0);
-    let mut g = Sv1Gate::new(&PREFIX, 4, Some(pool));
+    let mut g = sv1_gate_on(Some(pool));
     assert_eq!(g.gate.downstream_target(), pool, "starts on the pool's");
     let line = g.suggest_difficulty(0.0001).expect("the difficulty moves");
     let told = translate::set_difficulty_from_line(&line).unwrap();
@@ -598,7 +604,7 @@ fn sv1_difficulty_as_a_string_and_notify_with_extra_params_are_read() {
 
 #[test]
 fn an_unparsable_sv1_submit_counts_toward_the_share_rate() {
-    let mut g = Sv1Gate::new(&PREFIX, 4, Some(up()));
+    let mut g = sv1_gate_on(Some(up()));
     assert_eq!(g.unplaced(), Verdict::Forward { measured: None });
     assert_eq!(
         g.check(&submit_line("unknown-job", 0)),
@@ -712,7 +718,7 @@ fn a_job_the_gate_cannot_track_is_known_as_such() {
 
 #[test]
 fn a_share_is_rebuilt_with_the_mask_its_job_was_sent_under() {
-    let mut g = Sv1Gate::new(&PREFIX, ROLLED.len() as u16, Some(up()));
+    let mut g = sv1_gate_on(Some(up()));
     g.gate.force_downstream(Target::from_le_bytes(down()));
     g.set_version_mask(0);
     let line = notify_line();
@@ -752,4 +758,38 @@ fn a_prefix_the_gate_cannot_take_ends_the_tracking() {
     let mut g = gate();
     g.set_extranonce_prefix(vec![0xee; 31]);
     assert!(!g.follows(1));
+    let g = ShareGate::extended(vec![0xee; 33], 4, Some(&up()), &[0xff; 32], 0.0);
+    assert!(!g.is_tracking());
+}
+
+#[test]
+fn an_sv1_miner_and_its_pool_build_the_same_coinbase() {
+    let notify = |coinb1: &str| {
+        serde_json::json!({"id": null, "method": "mining.notify", "params": [
+            "j", "00".repeat(32), coinb1, "c2", [], "20000000", "1d00ffff", "65000000", true
+        ], "more": 1})
+    };
+    use stratum_core::bitcoin::hashes::hex::FromHex;
+    let miners = "11223344";
+    for (extranonce1, size) in [
+        ("aabbccdd", 8),
+        ("aa", 5),
+        ("aabbccdd", 7),
+        ("0102030405060708", 8),
+    ] {
+        let bytes = Vec::<u8>::from_hex(extranonce1).unwrap();
+        let mut g = Sv1Gate::new(&bytes, size, None).unwrap();
+        let line = g.line_to_miner(notify("c1").to_string()).unwrap();
+        let line: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let coinb1 = line["params"][2].as_str().unwrap();
+        let extranonce2 = g.extranonce2_for_pool(miners);
+        assert_eq!(extranonce2.len(), 2 * usize::from(size));
+        assert_eq!(
+            format!("{coinb1}{}{miners}c2", hex(&MINER_EXTRANONCE1)),
+            format!("c1{extranonce1}{extranonce2}c2")
+        );
+        // Nothing else about the job changes.
+        assert_eq!(line, notify(coinb1));
+    }
+    assert!(Sv1Gate::new(&[1], POOL_EXTRANONCE2_MIN - 1, None).is_none());
 }

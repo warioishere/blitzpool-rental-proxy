@@ -22,6 +22,7 @@ use crate::proto::sv2::relay::codec::{parse_new_extended_job, parse_set_new_prev
 use crate::proto::sv2::relay::{open_on, probe_sv2, ProbeFailure, Read, Write};
 use crate::proto::{connect_tcp, translate, LoginRefused};
 use crate::session::UpstreamTarget;
+use crate::share_gate::POOL_EXTRANONCE2_MIN;
 
 /// Upper bound for reaching a pool, logging in and receiving its first job.
 const POOL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,6 +47,9 @@ pub enum RefusalCode {
     /// Logged in, but no job arrived.
     #[serde(rename = "pool-no-job")]
     NoJob,
+    /// The pool leaves its miners too little extranonce for the rig.
+    #[serde(rename = "pool-extranonce-too-small")]
+    ExtranonceTooSmall,
     /// The first job does not build on the Bitcoin tip.
     #[serde(rename = "pool-wrong-chain")]
     WrongChain,
@@ -147,14 +151,14 @@ async fn first_job(
     let unreachable = |e| refuse(RefusalCode::Unreachable, format!("{e:#}"));
     if miner == Some(Protocol::Sv1) {
         let tcp = connect_tcp(&target.url).await.map_err(unreachable)?;
-        let handshake = sv1::handshake_over(tcp, target, Some(identity));
+        let handshake = sv1::handshake_over(tcp, target, identity);
         match tokio::time::timeout(left(deadline, POOL_TIMEOUT), handshake).await {
             Ok(Err(e)) if e.is::<sv1::NotSv1>() => {}
-            other => return sv1_first_job(other, deadline).await,
+            other => return sv1_first_job(other, miner, deadline).await,
         }
     }
     match probe_sv2(target).await {
-        Ok((read, write)) => sv2_first_job(read, write, identity, deadline).await,
+        Ok((read, write)) => sv2_first_job(read, write, identity, miner, deadline).await,
         Err(ProbeFailure::Unreachable(e)) => Err(unreachable(e)),
         Err(ProbeFailure::NotSv2(e)) => {
             // An SV2 miner is not taken to SV1 on a pool with a key.
@@ -164,21 +168,25 @@ async fn first_job(
                 let detail = format!("no Stratum V2 setup: {e:#}");
                 return Err(refuse(RefusalCode::NotStratum, detail));
             }
-            let handshake = sv1::connect_pool(target, Some(identity));
+            let handshake = sv1::connect_pool(target, identity);
             let handshake = tokio::time::timeout(left(deadline, POOL_TIMEOUT), handshake);
-            sv1_first_job(handshake.await, deadline).await
+            sv1_first_job(handshake.await, miner, deadline).await
         }
     }
 }
 
-/// Refuse a pool whose extranonce the proxy cannot follow the work with: a
-/// rental leaves such a pool with its first share.
-fn provable(extranonce: usize) -> Result<(), PoolRefusal> {
-    if extranonce > crate::share_gate::MAX_EXTRANONCE {
-        return Err(refuse(
-            RefusalCode::NotStratum,
-            format!("an extranonce of {extranonce} bytes; 32 is the most there can be"),
-        ));
+/// Refuse a pool whose extranonce is of no use: one the proxy cannot follow the
+/// work with, as a rental leaves such a pool with its first share, or one that
+/// leaves an SV1 `miner` too little.
+fn usable(prefix: usize, rolled: usize, miner: Option<Protocol>) -> Result<(), PoolRefusal> {
+    if prefix + rolled > crate::share_gate::MAX_EXTRANONCE {
+        let detail = format!("an extranonce of {} bytes; 32 is the most", prefix + rolled);
+        return Err(refuse(RefusalCode::NotStratum, detail));
+    }
+    let least = usize::from(POOL_EXTRANONCE2_MIN);
+    if miner == Some(Protocol::Sv1) && rolled < least {
+        let detail = format!("an extranonce2 of {rolled} bytes; the rig needs {least}");
+        return Err(refuse(RefusalCode::ExtranonceTooSmall, detail));
     }
     Ok(())
 }
@@ -191,6 +199,7 @@ fn left(deadline: Instant, cap: Duration) -> Duration {
 /// The first job of the pool behind an SV1 `handshake`.
 async fn sv1_first_job(
     handshake: Result<anyhow::Result<sv1::PoolConn>, tokio::time::error::Elapsed>,
+    miner: Option<Protocol>,
     deadline: Instant,
 ) -> Result<PoolJob, PoolRefusal> {
     let mut conn = match handshake {
@@ -206,7 +215,11 @@ async fn sv1_first_job(
         }
         Err(_) => return Err(refuse(RefusalCode::NotStratum, "no Stratum answer in time")),
     };
-    provable(conn.extranonce1.len() / 2 + conn.extranonce2_size as usize)?;
+    usable(
+        conn.extranonce1.len() / 2,
+        conn.extranonce2_size as usize,
+        miner,
+    )?;
     if let Some(n) = conn
         .prelude
         .iter()
@@ -246,6 +259,7 @@ async fn sv2_first_job(
     mut read: Read,
     mut write: Write,
     identity: &str,
+    miner: Option<Protocol>,
     deadline: Instant,
 ) -> Result<PoolJob, PoolRefusal> {
     let spec = crate::proto::relay::translate_open_spec();
@@ -255,7 +269,11 @@ async fn sv2_first_job(
     )
     .await;
     match open {
-        Ok(Ok(info)) => provable(info.extranonce_prefix.len() + usize::from(info.extranonce_size))?,
+        Ok(Ok(info)) => usable(
+            info.extranonce_prefix.len(),
+            usize::from(info.extranonce_size),
+            miner,
+        )?,
         Ok(Err(e)) => {
             return Err(match e.downcast_ref::<LoginRefused>() {
                 Some(r) => refuse(RefusalCode::AuthRefused, r.0.clone()),
@@ -417,6 +435,8 @@ pub(crate) mod tests {
         Silent,
         /// Like `Silent`, handing out `extranonce1`.
         Idle { extranonce1: &'static str },
+        /// Like `Silent`, leaving so many bytes of extranonce2.
+        Leaves(u32),
         /// Like `Silent`, accepting every share: difficulty 5000 right after
         /// the subscribe reply, "512" (a string) after each share.
         Retargets,
@@ -450,8 +470,8 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// A coinbase around an extranonce of 8 bytes.
-    const COINB1: &str = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0c03333333";
+    /// A coinbase around an extranonce of 12 bytes.
+    const COINB1: &str = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff1003333333";
     const COINB2: &str = "ffffffff0100f2052a010000000000000000";
 
     fn set_difficulty(difficulty: Value) -> Value {
@@ -481,8 +501,12 @@ pub(crate) mod tests {
                                 Sv1Pool::Idle { extranonce1 } => extranonce1,
                                 _ => "deadbeef",
                             };
+                            let size = match &mode {
+                                Sv1Pool::Leaves(size) => *size,
+                                _ => 8,
+                            };
                             let reply =
-                                json!({"id": id, "result": [[], extranonce1, 4], "error": null});
+                                json!({"id": id, "result": [[], extranonce1, size], "error": null});
                             match &mode {
                                 Sv1Pool::Retargets => {
                                     format!("{reply}\n{}", set_difficulty(json!(5000)))
@@ -555,7 +579,7 @@ pub(crate) mod tests {
                                 tokio::time::sleep(Duration::from_millis(300)).await;
                                 line.to_string()
                             }
-                            Sv1Pool::Silent | Sv1Pool::Rolls(_) | Sv1Pool::Idle { .. } | Sv1Pool::Retargets => json!({"id": id, "result": true, "error": null}).to_string(),
+                            Sv1Pool::Silent | Sv1Pool::Leaves(_) | Sv1Pool::Rolls(_) | Sv1Pool::Idle { .. } | Sv1Pool::Retargets => json!({"id": id, "result": true, "error": null}).to_string(),
                             Sv1Pool::Job { height, prev } | Sv1Pool::JobFor { height, prev, .. } => {
                                 let h = height.to_le_bytes();
                                 let coinb1 = format!(
@@ -683,7 +707,25 @@ pub(crate) mod tests {
         let extranonce1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let pool = sv1_pool(Sv1Pool::Idle { extranonce1 }).await;
         let refusal = probe_pool(&pool, "w", None, None).await.unwrap_err();
-        assert!(refusal.detail.contains("34 bytes"), "{}", refusal.detail);
+        assert!(refusal.detail.contains("38 bytes"), "{}", refusal.detail);
+    }
+
+    #[tokio::test]
+    async fn a_pool_that_leaves_an_sv1_rig_too_little_extranonce_is_refused() {
+        for (size, miner, passes) in [
+            (4, Some(Protocol::Sv1), false),
+            (5, Some(Protocol::Sv1), true),
+            (4, Some(Protocol::Sv2), true),
+        ] {
+            let pool = sv1_pool(Sv1Pool::Leaves(size)).await;
+            let refusal = probe_pool(&pool, "w", miner, None).await.unwrap_err();
+            // The pool sends no job, so one that passes this check ends there.
+            let want = match passes {
+                true => RefusalCode::NoJob,
+                false => RefusalCode::ExtranonceTooSmall,
+            };
+            assert_eq!(refusal.code, want, "{size} {miner:?}");
+        }
     }
 
     #[tokio::test]

@@ -418,11 +418,6 @@ impl Order {
         }
     }
 
-    /// Is `pool` one of this order's pools (its primary or its fallback)?
-    pub fn uses_pool(&self, pool: &UpstreamTarget) -> bool {
-        self.target == *pool || self.fallback.as_ref() == Some(pool)
-    }
-
     /// True when a budgeted rental has consumed its prepaid credit.
     pub fn funding_exhausted(&self) -> bool {
         self.budget > 0.0 && self.cost() >= self.budget
@@ -934,7 +929,8 @@ impl OrderStore {
     /// `connect` returned for it.
     pub async fn connect<F, Fut, T>(
         &self,
-        order: &Order,
+        id: &str,
+        (primary, fallback): (&UpstreamTarget, Option<&UpstreamTarget>),
         mut connect: F,
     ) -> anyhow::Result<(UpstreamTarget, T)>
     where
@@ -944,16 +940,16 @@ impl OrderStore {
         let failed = {
             let failed = self.failed_pools.lock().unwrap();
             failed
-                .get(&order.id)
-                .is_some_and(|(pool, at)| *pool == order.target && at.elapsed() < FAILED_POOL)
+                .get(id)
+                .is_some_and(|(pool, at)| pool == primary && at.elapsed() < FAILED_POOL)
         };
-        let (first, second) = match &order.fallback {
-            Some(fallback) if failed => (fallback, Some(&order.target)),
-            fallback => (&order.target, fallback.as_ref()),
+        let (first, second) = match fallback {
+            Some(fallback) if failed => (fallback, Some(primary)),
+            fallback => (primary, fallback),
         };
         let moved_to = |pool: &UpstreamTarget| {
             let mut h = self.health.lock().unwrap();
-            h.entry(order.id.clone()).or_default().moved_to(pool);
+            h.entry(id.to_string()).or_default().moved_to(pool);
         };
         let err = match connect(first.clone()).await {
             Ok(t) => {
@@ -962,11 +958,11 @@ impl OrderStore {
             }
             Err(e) => e,
         };
-        self.note_pool_failed(&order.id, first);
+        self.note_pool_failed(id, first);
         let Some(second) = second else {
             return Err(err);
         };
-        warn!(order = %order.id, pool = %first.url, error = %format!("{err:#}"), "buyer pool failed; trying the rental's other pool");
+        warn!(order = %id, pool = %first.url, error = %format!("{err:#}"), "buyer pool failed; trying the rental's other pool");
         let t = connect(second.clone()).await?;
         moved_to(second);
         Ok((second.clone(), t))

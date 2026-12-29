@@ -163,7 +163,7 @@ impl RpcMessage {
     }
 
     /// The extranonce1 and extranonce2 size of a `mining.set_extranonce`.
-    fn extranonce(&self) -> Option<(String, u32)> {
+    pub fn extranonce(&self) -> Option<(String, u32)> {
         if self.method.as_deref() != Some("mining.set_extranonce") {
             return None;
         }
@@ -188,27 +188,6 @@ impl RpcMessage {
     pub fn set_version_mask(mask: u32) -> Self {
         let mask = json!([format!("{mask:08x}")]);
         Self::request(Value::Null, "mining.set_version_mask", mask)
-    }
-
-    /// `mining.set_extranonce` notification (server → miner) — used on an
-    /// upstream switch when the miner supports the extranonce-subscribe
-    /// extension.
-    pub fn set_extranonce(extranonce1: &str, extranonce2_size: u32) -> Self {
-        Self::request(
-            Value::Null,
-            "mining.set_extranonce",
-            json!([extranonce1, extranonce2_size]),
-        )
-    }
-
-    /// `client.reconnect` (server → miner) — the universal fallback for an
-    /// upstream switch when the miner can't take a live extranonce change.
-    pub fn client_reconnect(host: &str, port: u16, wait_secs: u32) -> Self {
-        Self::request(
-            Value::Null,
-            "client.reconnect",
-            json!([host, port, wait_secs]),
-        )
     }
 }
 
@@ -260,10 +239,7 @@ pub struct PoolConn {
 ///
 /// `None` stops after `subscribe`: the connection is for the pool's
 /// extranonce and carries no login, so no share may be submitted on it.
-pub async fn connect_pool(
-    target: &UpstreamTarget,
-    authorize_as: Option<&str>,
-) -> anyhow::Result<PoolConn> {
+pub async fn connect_pool(target: &UpstreamTarget, authorize_as: &str) -> anyhow::Result<PoolConn> {
     let tcp = super::connect_tcp(&target.url).await?;
     handshake_over(tcp, target, authorize_as).await
 }
@@ -280,7 +256,7 @@ pub struct NotSv1(String);
 pub async fn handshake_over(
     tcp: TcpStream,
     target: &UpstreamTarget,
-    authorize_as: Option<&str>,
+    authorize_as: &str,
 ) -> anyhow::Result<PoolConn> {
     let (r, mut write) = tcp.into_split();
     let mut read = Lines::new(r, POOL_LINE);
@@ -303,21 +279,19 @@ pub async fn handshake_over(
         parse_subscribe_result(&answer).ok_or_else(|| anyhow::anyhow!("bad subscribe result"))?;
     let subscribed = prelude.len();
 
-    if let Some(worker) = authorize_as {
-        let auth = RpcMessage::request(
-            json!(3),
-            "mining.authorize",
-            json!([worker, target.password]),
-        );
-        write.write_all(auth.to_line().as_bytes()).await?;
-        let mut answer = read_response(&mut read, &mut prelude, LOGIN_TIMEOUT).await?;
-        let decided = answer.result.as_ref().is_some_and(Value::is_boolean);
-        if configured.is_none() && answer.id != auth.id && !decided {
-            configured = Some(answer.version_rolling());
-            answer = read_response(&mut read, &mut prelude, LOGIN_TIMEOUT).await?;
-        }
-        answer.check_authorized()?;
+    let auth = RpcMessage::request(
+        json!(3),
+        "mining.authorize",
+        json!([authorize_as, target.password]),
+    );
+    write.write_all(auth.to_line().as_bytes()).await?;
+    let mut answer = read_response(&mut read, &mut prelude, LOGIN_TIMEOUT).await?;
+    let decided = answer.result.as_ref().is_some_and(Value::is_boolean);
+    if configured.is_none() && answer.id != auth.id && !decided {
+        configured = Some(answer.version_rolling());
+        answer = read_response(&mut read, &mut prelude, LOGIN_TIMEOUT).await?;
     }
+    answer.check_authorized()?;
 
     // One the pool changed during the login is the connection's own from here
     // on: nobody has seen the first.
@@ -442,13 +416,6 @@ mod tests {
         assert_eq!(m.result, Some(json!(true)));
     }
 
-    #[test]
-    fn set_extranonce_roundtrip() {
-        let e = RpcMessage::set_extranonce("deadbeef", 4);
-        let parsed = RpcMessage::parse(e.to_line().trim()).unwrap();
-        assert_eq!(parsed.method.as_deref(), Some("mining.set_extranonce"));
-    }
-
     /// The pool's initial `set_difficulty` + `notify` interleave the handshake
     /// (they arrive before/around the authorize reply). `read_response` must keep
     /// them in `prelude` (so the relay can forward them) and still return the
@@ -474,7 +441,7 @@ mod tests {
             }
             lines.next_line().await.unwrap();
         });
-        connect_pool(&target, Some("w")).await
+        connect_pool(&target, "w").await
     }
 
     #[tokio::test]

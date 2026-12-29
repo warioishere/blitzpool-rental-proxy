@@ -3,14 +3,13 @@
 //! stratum-rental-proxy — entry point.
 //!
 //! Binds the downstream Stratum server (SV1 and SV2 on one port),
-//! accepts seller miners, and drives each through its protocol relay with a
-//! swappable upstream: idle → the rig's default pool, rented → the buyer's pool.
+//! accepts seller miners, and drives each through its protocol relay to its
+//! pool: idle → the rig's default pool, rented → the buyer's pool.
 //! Persistent rig/order state lives in SQLite; the HTTP control API steers
 //! rentals and the expiry task auto-reverts finished ones.
 
 mod api;
 mod chain;
-mod config;
 mod control;
 mod db;
 mod failback;
@@ -43,17 +42,9 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let cfg = config::Config::from_env()?;
+    let listen = std::env::var("RENTAL_PROXY_LISTEN").unwrap_or_else(|_| "0.0.0.0:3333".into());
     let keys = proto::sv2::keys::NoiseKeys::from_env_or_generate()?;
-    info!(listen = %cfg.listen, "stratum-rental-proxy starting");
-
-    // Register-only: only workers with a registered rig (or an active rental)
-    // are served. The optional default upstream is purely an SV1 handshake
-    // bootstrap (SV2 needs none). Unset ⇒ SV1 unavailable, SV2 register-only.
-    match &cfg.default_upstream {
-        Some(u) => info!(bootstrap = %u.url, "SV1 handshake bootstrap configured (register-only routing)"),
-        None => info!("no SV1 bootstrap (RENTAL_PROXY_POOL_URL unset) — SV2 register-only; SV1 miners rejected"),
-    }
+    info!(%listen, "stratum-rental-proxy starting");
 
     // The Bitcoin tip the pool probe checks a buyer pool's first job against.
     let chain = chain::Electrum::from_env()
@@ -68,9 +59,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Both ports before the database: with one of them taken another proxy is
     // running, and two must not end the same rentals.
-    let listener = TcpListener::bind(&cfg.listen)
+    let listener = TcpListener::bind(&listen)
         .await
-        .with_context(|| format!("bind {}", cfg.listen))?;
+        .with_context(|| format!("bind {listen}"))?;
     let api_addr = std::env::var("RENTAL_PROXY_API").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let api_listener = TcpListener::bind(&api_addr)
         .await
@@ -132,7 +123,6 @@ async fn main() -> anyhow::Result<()> {
 
     let booked = orders.clone();
     let ctx = ProxyContext {
-        default_target: cfg.default_upstream.clone(),
         registry,
         sellers,
         orders,

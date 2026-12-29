@@ -62,7 +62,7 @@ use super::keys::NoiseKeys;
 use super::wire::{self, Sv2Frame};
 use crate::control::{self, AnySession, SessionStatus};
 use crate::orders::OrderStore;
-use crate::proto::{ProxyContext, LOGIN_TIMEOUT, MINER_LOGIN_TIMEOUT};
+use crate::proto::{Place, ProxyContext, LOGIN_TIMEOUT, MINER_LOGIN_TIMEOUT};
 use crate::session::{
     await_answer, must_leave, take_acked, take_one, Acked, Delivery, Routing, Unanswered,
     UpstreamTarget, Worth, FIRST_REQUEST_ID, HANGS_UP, SHORT_LIVED,
@@ -375,10 +375,6 @@ impl ReconnectSignal {
         let _ = self.signal.wait_for(meant).await;
     }
 }
-
-/// What [`Sv2Session::died_tx`] carries: SV1 sessions number their upstreams, an
-/// SV2 session has one.
-const ONLY_UPSTREAM: u64 = 0;
 
 struct ActiveUpstream {
     target: UpstreamTarget,
@@ -886,7 +882,7 @@ impl Inner {
 pub struct Sv2Session {
     inner: Mutex<Inner>,
     /// Tells the supervisor that the pool is gone, see [`Sv2Session::report_dead`].
-    died_tx: mpsc::UnboundedSender<u64>,
+    died_tx: mpsc::UnboundedSender<()>,
     /// For crediting measured delivered work to the active rental order.
     orders: Arc<OrderStore>,
     /// Fired by [`Sv2Session::force_reconnect`] to drop the miner connections so
@@ -945,14 +941,9 @@ impl Sv2Session {
     }
 
     /// Whether the rig has nothing to offer a miner of its worker: it mines for
-    /// another order than `desired`, the worker's active one, or idles on
-    /// another pool than the seller's `idle` one, its miners were all sent away,
+    /// another order than `place` says, or idles on another pool, its miners were all sent away,
     /// or its upstream is gone and nobody waits for the pool.
-    async fn is_stale(
-        &self,
-        desired: Option<&crate::orders::Order>,
-        idle: Option<&UpstreamTarget>,
-    ) -> bool {
+    async fn is_stale(&self, place: &Place) -> bool {
         if self.reconnect.borrow().all > 0 {
             return true;
         }
@@ -962,9 +953,9 @@ impl Sv2Session {
         if !i.upstream_alive && (i.members.is_empty() || i.channels.is_empty()) {
             return true;
         }
-        match desired {
-            Some(o) => i.routing.order_id() != Some(o.id.as_str()),
-            None => i.routing.order_id().is_some() || idle != Some(&i.active.target),
+        match place {
+            Place::Rental { order_id, .. } => i.routing.order_id() != Some(order_id),
+            Place::Idle(pool) => i.routing.order_id().is_some() || *pool != i.active.target,
         }
     }
 
@@ -1213,7 +1204,7 @@ impl Sv2Session {
     }
 
     fn report_dead(&self) {
-        let _ = self.died_tx.send(ONLY_UPSTREAM);
+        let _ = self.died_tx.send(());
     }
 
     /// Leave the upstream, of no use to its rental, if it has one, because of
@@ -1406,7 +1397,7 @@ async fn connect_sv1_upstream(
     user_identity: &str,
     spec: &OpenSpec,
 ) -> anyhow::Result<Sv1UpConn> {
-    let conn = sv1::connect_pool(target, Some(user_identity)).await?;
+    let conn = sv1::connect_pool(target, user_identity).await?;
     // The miner on a Standard channel cannot be told not to roll the version.
     let mask = conn.version_rolling.mask();
     if !spec.is_extended() && mask != translate::VERSION_ROLLING_MASK {
@@ -1991,7 +1982,7 @@ pub(crate) async fn try_pool(target: &UpstreamTarget, account: &str) -> anyhow::
         Ok(_) => Ok(()),
         Err(f) => {
             f.allow_translation(target)?;
-            sv1::connect_pool(target, Some(account)).await.map(drop)
+            sv1::connect_pool(target, account).await.map(drop)
         }
     }
 }
@@ -2018,7 +2009,7 @@ pub async fn handle_seller_miner_sv2(
 
     // 2. Acknowledge setup (flags=0, permissive). Register-only: no upstream is
     //    contacted yet — it is resolved from the worker in the OpenMiningChannel
-    //    below, so SV2 needs no bootstrap/fallback pool at all.
+    //    below.
     let (to_miner, to_miner_rx) = mpsc::unbounded_channel::<Sv2Frame>();
     let miner_writer = spawn_writer(down_write, to_miner_rx);
     to_miner
@@ -2033,13 +2024,7 @@ pub async fn handle_seller_miner_sv2(
         parse_miner_open(&mut open_frame).ok_or_else(|| anyhow!("expected OpenMiningChannel"))?;
     // Asked here as well as under the gate below: a gate is kept per worker
     // name, so only a name that is known may have one.
-    let known = ctx.sellers.get(&worker).await?.is_some()
-        || ctx
-            .orders
-            .active_for_worker(&worker, crate::orders::now_ms())
-            .await?
-            .is_some();
-    if !known {
+    if ctx.place(&worker).await?.is_none() {
         warn!(%peer, %worker, "rejected unregistered worker (register-only)");
         let _ = to_miner.send(open_channel_error(spec.request_id(), "unknown-user")?);
         bail!("unregistered worker {worker} — register the rig first");
@@ -2088,32 +2073,15 @@ async fn join_rig(
     // rented rig is still served while the buyer's order runs. Resolved under
     // the gate, so a bundle, a retire and a fresh build all act on the same
     // state.
-    let idle_target = ctx.sellers.default_pool(worker).await?;
-    let active_order = ctx
-        .orders
-        .active_for_worker(worker, crate::orders::now_ms())
-        .await?;
-    let (open_target, routing) = match (&active_order, &idle_target) {
-        (Some(o), _) => (
-            o.target.clone(),
-            Routing::Rented {
-                order_id: o.id.clone(),
-            },
-        ),
-        (None, Some(idle)) => (idle.clone(), Routing::Idle),
-        (None, None) => {
-            warn!(%peer, %worker, "rejected unregistered worker (register-only)");
-            let _ = to_miner.send(open_channel_error(spec.request_id(), "unknown-user")?);
-            bail!("unregistered worker {worker} — register the rig first");
-        }
+    let Some(place) = ctx.place(worker).await? else {
+        warn!(%peer, %worker, "rejected unregistered worker (register-only)");
+        let _ = to_miner.send(open_channel_error(spec.request_id(), "unknown-user")?);
+        bail!("unregistered worker {worker} — register the rig first");
     };
 
     let attached = match (rig, rig_rx) {
         (Some(rig), Some(reconnect_rx)) => {
-            if rig
-                .is_stale(active_order.as_ref(), idle_target.as_ref())
-                .await
-            {
+            if rig.is_stale(&place).await {
                 // Its miners, if any, are to follow: a fresh rig is built below,
                 // on the right pool, and those that return join it.
                 rig.force_reconnect();
@@ -2143,7 +2111,7 @@ async fn join_rig(
             // Build the session with a placeholder upstream, then connect +
             // install the real one — SV2 passthrough or SV1 translation,
             // auto-detected. On primary failure, fall back to the order's pool.
-            let (died_tx, died_rx) = mpsc::unbounded_channel::<u64>();
+            let (died_tx, died_rx) = mpsc::unbounded_channel::<()>();
             let (placeholder_to_up, _placeholder_rx) = mpsc::unbounded_channel::<Sv2Frame>();
             let session = Arc::new(Sv2Session {
                 died_tx,
@@ -2151,7 +2119,7 @@ async fn join_rig(
                 reconnect: watch::channel(Reconnect::default()).0,
                 inner: Mutex::new(Inner {
                     active: ActiveUpstream {
-                        target: open_target.clone(),
+                        target: UpstreamTarget::default(),
                         to_up: placeholder_to_up,
                         reader: tokio::spawn(async {}), // placeholders, installed below
                         writer: tokio::spawn(async {}),
@@ -2167,7 +2135,7 @@ async fn join_rig(
                     heard: Instant::now(),
                     members: std::collections::HashMap::new(),
                     next_member_id: 1,
-                    routing: routing.clone(),
+                    routing: place.routing(),
                     delivery: Delivery::new(),
                     label: worker.to_string(),
                     translating: false,
@@ -2193,18 +2161,13 @@ async fn join_rig(
                     target,
                     spec.clone(),
                     worker,
-                    routing.clone(),
+                    place.routing(),
                     member_id,
                 )
             };
-            let upstream = match &active_order {
-                Some(o) => ctx.orders.connect(o, install).await.map(|(pool, ())| pool),
-                None => install(open_target.clone())
-                    .await
-                    .map(|()| open_target.clone()),
-            };
+            let upstream = ctx.connect(&place, install).await;
             let upstream = match upstream {
-                Ok(pool) => pool,
+                Ok((pool, ())) => pool,
                 Err(e) => {
                     let _ = to_miner.send(open_channel_error(
                         spec.request_id(),
@@ -2221,22 +2184,7 @@ async fn join_rig(
             // and this registration signalled the sessions registered then,
             // not this one. Resolve again; if the miner's place moved, send it
             // round again so it reconnects onto the right pool.
-            let order_now = ctx
-                .orders
-                .active_for_worker(worker, crate::orders::now_ms())
-                .await;
-            let moved = match &order_now {
-                Ok(Some(o)) => routing.order_id() != Some(o.id.as_str()),
-                // Unknown: the reconnect resolves it again.
-                Err(_) => true,
-                Ok(None) => {
-                    routing.order_id().is_some()
-                        || !matches!(
-                            ctx.sellers.default_pool(worker).await,
-                            Ok(Some(pool)) if pool == open_target
-                        )
-                }
-            };
+            let moved = !matches!(ctx.place(worker).await, Ok(Some(now)) if now == place);
             if moved {
                 info!(%peer, %worker, "order or idle pool changed while connecting; reconnecting the miner");
                 session.force_reconnect();
@@ -2260,14 +2208,8 @@ async fn join_rig(
                 ctx.sv2_rigs.insert_if_absent(worker, session.clone()).await;
             }
             drop(_hold);
-            match &active_order {
-                Some(o) => {
-                    info!(%peer, %worker, member = member_id, upstream = %upstream.url, order = %o.id, "sv2 relay established (rented)")
-                }
-                None => {
-                    info!(%peer, %worker, member = member_id, upstream = %upstream.url, "sv2 relay established (idle)")
-                }
-            }
+            let order = place.routing();
+            info!(%peer, %worker, member = member_id, upstream = %upstream.url, order = ?order.order_id(), "sv2 relay established");
             (session, member_id, reconnect_rx)
         }
     })

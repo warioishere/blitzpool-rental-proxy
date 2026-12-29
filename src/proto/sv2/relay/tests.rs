@@ -472,7 +472,6 @@ async fn relay_supports_multiple_channels_on_one_connection() {
     let registry = crate::registry::Registry::new();
     let pool = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(pool.clone()),
@@ -519,7 +518,6 @@ async fn vardiff_set_target_forwards_to_miner() {
     let registry = crate::registry::Registry::new();
     let pool = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(pool.clone()),
@@ -658,7 +656,6 @@ async fn unregistered_worker_is_rejected() {
     let registry = crate::registry::Registry::new();
     let pool = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(pool.clone()),
@@ -759,7 +756,6 @@ async fn group_broadcast_job_reaches_miner() {
     let registry = crate::registry::Registry::new();
     let db = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -912,7 +908,6 @@ async fn a_group_job_reaches_only_the_members_of_its_own_group() {
     let registry = crate::registry::Registry::new();
     let db = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -1064,7 +1059,6 @@ async fn force_reconnect_drops_the_miner_connection() {
     let db = crate::db::test_pool().await;
     let orders = crate::orders::OrderStore::new(db.clone());
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         // Short idle-grace so the post-drop deregistration is observable in the
         // test window (the miner here does not reconnect).
@@ -1154,7 +1148,6 @@ async fn connect_with_active_rental_opens_on_buyer_directly() {
     let db = crate::db::test_pool().await;
     let orders = crate::orders::OrderStore::new(db.clone());
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -1234,7 +1227,6 @@ async fn connect_with_active_rental_opens_on_the_fallback_when_the_primary_is_do
     let db = crate::db::test_pool().await;
     let orders = crate::orders::OrderStore::new(db.clone());
     let ctx = ProxyContext {
-        default_target: None,
         registry: crate::registry::Registry::new(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -1294,7 +1286,6 @@ async fn same_worker_miners_form_one_rig() {
     let registry = crate::registry::Registry::new();
     let db = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -1365,7 +1356,6 @@ async fn bundled_member_can_leave_and_rejoin_without_dropping_the_rig() {
     let registry = crate::registry::Registry::new();
     let db = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -1457,7 +1447,6 @@ async fn simultaneous_same_worker_connects_form_one_rig() {
     let registry = crate::registry::Registry::new();
     let db = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -1521,7 +1510,6 @@ async fn idle_rig_is_reaped_after_grace() {
     let registry = crate::registry::Registry::new();
     let db = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Arc::new(Sv2RigRegistry::with_grace(Duration::from_millis(150))),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -1590,7 +1578,6 @@ async fn reconnect_within_grace_reuses_the_warm_rig() {
     let registry = crate::registry::Registry::new();
     let db = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Arc::new(Sv2RigRegistry::with_grace(Duration::from_millis(500))),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -1774,7 +1761,6 @@ async fn mixed_standard_and_extended_members_share_one_rig() {
     let registry = crate::registry::Registry::new();
     let db = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -1921,7 +1907,6 @@ async fn sv2_miner_rented_onto_sv1_pool_translates_end_to_end() {
     let registry = crate::registry::Registry::new();
     let db = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -2075,7 +2060,7 @@ async fn mine_and_submit_one(
     let target = target.ok_or_else(|| anyhow!("no target"))?;
 
     // Full extranonce = the channel prefix + the miner's rolled part.
-    let miner_extranonce = vec![0u8, 0, 0, 1];
+    let miner_extranonce = vec![0u8, 0, 0, 0, 0, 0, 0, 1];
     let mut full_en = extranonce_prefix;
     full_en.extend_from_slice(&miner_extranonce);
     let empty: Vec<Vec<u8>> = vec![];
@@ -2145,7 +2130,7 @@ async fn validating_sv1_pool_at(
     const NBITS: u32 = 0x1d00_ffff;
     const NTIME: u32 = 0x6500_0000;
     let en1: Vec<u8> = vec![0xaa, 0xbb, 0xcc, 0xdd];
-    let (coinb1, coinb2) = legacy_cb_reserving(en1.len() + 4);
+    let (coinb1, coinb2) = legacy_cb_reserving(en1.len() + 8);
     let pv = [0x11u8; 32]; // internal byte order
     let pv_str = String::from(Sv1PrevHash(U256Owned::from(pv)));
     let share_target = translate::target_from_difficulty(difficulty).to_vec();
@@ -2181,7 +2166,7 @@ async fn validating_sv1_pool_at(
                         let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
                     }
                     "mining.subscribe" => {
-                        let reply = json!({"id": id, "result": [[["mining.notify", "1"]], hex_string(&en1), 4], "error": Value::Null});
+                        let reply = json!({"id": id, "result": [[["mining.notify", "1"]], hex_string(&en1), 8], "error": Value::Null});
                         let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
                         let sd = json!({"id": Value::Null, "method": "mining.set_difficulty", "params": [difficulty]});
                         let _ = w.write_all(format!("{sd}\n").as_bytes()).await;
@@ -2290,7 +2275,6 @@ async fn sv2_to_sv1_translated_share_is_cryptographically_valid() {
     let registry = crate::registry::Registry::new();
     let db = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -2446,7 +2430,6 @@ async fn sv2_standard_miner_onto_sv1_pool_is_cryptographically_valid() {
     let registry = crate::registry::Registry::new();
     let db = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -2551,7 +2534,6 @@ async fn force_reconnect_drops_all_bundled_members() {
     let registry = crate::registry::Registry::new();
     let db = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -2644,7 +2626,6 @@ async fn reattach_reconciles_rig_onto_active_rental_pool() {
     let db = crate::db::test_pool().await;
     let orders = crate::orders::OrderStore::new(db.clone());
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -2752,7 +2733,6 @@ async fn reattach_into_empty_grace_hull_routes_to_active_rental() {
     // (default 30s grace keeps it alive well across the reconnect).
     let sv2_rigs: Arc<Sv2RigRegistry> = Default::default();
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: sv2_rigs.clone(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -2861,7 +2841,6 @@ async fn reattach_into_empty_grace_hull_routes_to_an_sv1_rental_in_one_connect()
     let orders = crate::orders::OrderStore::new(db.clone());
     let sv2_rigs: Arc<Sv2RigRegistry> = Default::default();
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: sv2_rigs.clone(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -3075,7 +3054,6 @@ async fn a_rig_whose_rental_pool_is_down_mines_there_once_it_answers() {
     let db = crate::db::test_pool().await;
     let orders = crate::orders::OrderStore::new(db.clone());
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -3158,7 +3136,6 @@ async fn a_worker_with_an_active_order_but_no_seller_row_is_admitted_onto_the_re
     let db = crate::db::test_pool().await;
     let orders = crate::orders::OrderStore::new(db.clone());
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -3229,7 +3206,6 @@ async fn an_sv2_miner_under_a_high_pool_difficulty_is_measured_on_its_own_target
     let registry = crate::registry::Registry::new();
     let db = crate::db::test_pool().await;
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -3363,13 +3339,11 @@ async fn an_sv1_miner_under_a_high_pool_difficulty_is_measured_on_its_own_target
     let db = crate::db::test_pool().await;
     let pool_target = ext_target(&pool_addr.to_string(), "acctSV1");
     let ctx = ProxyContext {
-        default_target: Some(pool_target.clone()),
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
         orders: crate::orders::OrderStore::new(db.clone()),
     };
-    // Idle pool = the handshake pool, and the rental targets it too.
     register_rig(&ctx.sellers, "bc1qSELLER.rig1", pool_target.clone()).await;
     let orders = ctx.orders.clone();
     let order = orders
@@ -3386,40 +3360,7 @@ async fn an_sv1_miner_under_a_high_pool_difficulty_is_measured_on_its_own_target
         }
     });
 
-    // The first connection handshakes on the bootstrap, which is not logged in
-    // as the worker; this miner takes no live extranonce change, so the
-    // authorize sends it `client.reconnect` and the second connection
-    // handshakes on the rental's pool.
-    // An address of its own: reconnect hints are keyed by the miner's IP, and
-    // every other SV1 test miner on 127.0.0.1 would take this one's.
-    let from: std::net::SocketAddr = "127.0.0.44:0".parse().unwrap();
-    let connect = || async {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind(from).unwrap();
-        socket.connect(proxy_addr).await.unwrap()
-    };
-    let sock = connect().await;
-    let (r, mut w) = sock.into_split();
-    let mut lines = BufReader::new(r).lines();
-    w.write_all(b"{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[]}\n")
-        .await
-        .unwrap();
-    sv1_read_until(&mut lines, |v| v.get("id") == Some(&json!(1))).await;
-    w.write_all(
-        b"{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\"bc1qSELLER.rig1\",\"x\"]}\n",
-    )
-    .await
-    .unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        sv1_read_until(&mut lines, |v| {
-            v.get("method") == Some(&json!("client.reconnect"))
-        }),
-    )
-    .await
-    .expect("the miner was never told to reconnect");
-
-    let sock = connect().await;
+    let sock = TcpStream::connect(proxy_addr).await.unwrap();
     let (r, mut w) = sock.into_split();
     let mut lines = BufReader::new(r).lines();
     w.write_all(b"{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[]}\n")
@@ -3556,7 +3497,6 @@ async fn an_idle_pool_edit_reaches_a_single_device_rig() {
     let sv2_rigs: Arc<Sv2RigRegistry> = Default::default();
     let sellers = crate::store::SellerStore::new(db.clone());
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: sv2_rigs.clone(),
         sellers: sellers.clone(),
@@ -3653,7 +3593,6 @@ async fn new_pools_under_a_running_order_reach_the_rig_once_it_is_retired() {
     let orders = crate::orders::OrderStore::new(db.clone());
     let sv2_rigs: Arc<Sv2RigRegistry> = Default::default();
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: sv2_rigs.clone(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -3741,7 +3680,6 @@ async fn replacing_a_running_orders_pools_over_the_api_moves_its_sv2_miner() {
     let db = crate::db::test_pool().await;
     let orders = crate::orders::OrderStore::new(db.clone());
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -3850,7 +3788,6 @@ async fn a_rig_on_its_rentals_fallback_moves_back_to_the_primary_through_a_fresh
     let orders = crate::orders::OrderStore::new(db.clone());
     let sv2_rigs: Arc<Sv2RigRegistry> = Default::default();
     let ctx = ProxyContext {
-        default_target: None,
         registry: registry.clone(),
         sv2_rigs: sv2_rigs.clone(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -3972,7 +3909,6 @@ async fn spawn_sv2_proxy(ctx: ProxyContext) -> std::net::SocketAddr {
 async fn sv2_ctx() -> ProxyContext {
     let db = crate::db::test_pool().await;
     ProxyContext {
-        default_target: None,
         registry: crate::registry::Registry::new(),
         sv2_rigs: Default::default(),
         sellers: crate::store::SellerStore::new(db.clone()),
@@ -4545,11 +4481,7 @@ async fn a_batch_acked_after_a_raise_is_billed_at_what_each_share_was_worth() {
 #[tokio::test]
 async fn an_sv1_miners_batch_acked_after_a_raise_is_billed_at_what_each_share_was_worth() {
     let pool = spawn_raising_sv2_pool().await;
-    let bootstrap = crate::probe::tests::sv1_pool(crate::probe::tests::Sv1Pool::Silent).await;
-    let ctx = ProxyContext {
-        default_target: Some(bootstrap),
-        ..sv2_ctx().await
-    };
+    let ctx = sv2_ctx().await;
     let orders = ctx.orders.clone();
     let order = orders
         .create(RIG.into(), pool, None, 0, 1.0, 0.0)
@@ -5185,11 +5117,7 @@ async fn sv1_miner_on(
             });
         }
     });
-    let bootstrap = crate::probe::tests::sv1_pool(crate::probe::tests::Sv1Pool::Silent).await;
-    let ctx = ProxyContext {
-        default_target: Some(bootstrap),
-        ..sv2_ctx().await
-    };
+    let ctx = sv2_ctx().await;
     register_rig(&ctx.sellers, RIG, pool).await;
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = proxy.local_addr().unwrap();
@@ -5197,10 +5125,7 @@ async fn sv1_miner_on(
         let (sock, peer) = proxy.accept().await.unwrap();
         let _ = crate::proto::relay::handle_seller_miner(sock, peer.to_string(), ctx).await;
     });
-    // An address of its own, for the reconnect hints.
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.54:0".parse().unwrap()).unwrap();
-    let (r, mut w) = socket.connect(addr).await.unwrap().into_split();
+    let (r, mut w) = TcpStream::connect(addr).await.unwrap().into_split();
     let mut lines = BufReader::new(r).lines();
     for (id, method, params) in [
         (1, "mining.subscribe", json!([])),
@@ -5252,13 +5177,23 @@ async fn an_sv1_miner_gets_the_job_the_sv2_pool_activates() {
 }
 
 #[tokio::test]
-async fn an_sv1_miner_is_reconnected_when_its_sv2_channel_ends_or_changes() {
-    for end in [
-        close_channel_upstream(7).unwrap(),
-        set_extranonce_prefix(7, vec![0xCC; 8]).unwrap(),
-    ] {
-        let [job, prev] = coinbase_job(7, 1);
-        assert!(sv1_jobs_from(vec![job, prev, end]).await.is_none());
+async fn an_sv1_miner_is_reconnected_when_its_sv2_channel_ends() {
+    let [job, prev] = coinbase_job(7, 1);
+    let end = close_channel_upstream(7).unwrap();
+    assert!(sv1_jobs_from(vec![job, prev, end]).await.is_none());
+}
+
+#[tokio::test]
+async fn an_sv1_miners_jobs_follow_the_extranonce_of_its_sv2_channel() {
+    let [job, prev] = coinbase_job(7, 1);
+    let [next, next_prev] = coinbase_job(7, 2);
+    let change = set_extranonce_prefix(7, vec![0xCC; 8]).unwrap();
+    let frames = vec![job, prev, change, next, next_prev];
+    let jobs = sv1_jobs_from(frames).await.expect("dropped");
+    // The channel's prefix, then the padding: 8 bytes less the miner's 5.
+    for (job, prefix) in jobs.iter().zip(["aa", "cc"]) {
+        let coinb1 = job[2].as_str().unwrap();
+        assert!(coinb1.ends_with(&(prefix.repeat(8) + "000000")), "{coinb1}");
     }
 }
 
@@ -5352,12 +5287,69 @@ async fn a_miner_does_not_join_a_rig_whose_miners_were_sent_away() {
     // As after a dropped pool came back: its miners are told, and still there
     // when the next one arrives.
     old.inner.lock().await.upstream_alive = false;
-    assert!(
-        !old.is_stale(None, Some(&pool)).await,
-        "waiting for the pool"
-    );
+    let place = Place::Idle(pool);
+    assert!(!old.is_stale(&place).await, "waiting for the pool");
     old.force_reconnect();
-    assert!(old.is_stale(None, Some(&pool)).await);
+    assert!(old.is_stale(&place).await);
     assert_eq!(first_channel_within(addr, 3).await, vec![0xAA; 8]);
     assert!(old.inner.lock().await.retired);
+}
+
+#[tokio::test]
+async fn an_sv1_miners_share_is_valid_at_its_sv1_pool() {
+    use stratum_core::bitcoin::hashes::{sha256d, Hash};
+    use stratum_core::channels_sv2::merkle_root::merkle_root_from_path;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool = ext_target(&listener.local_addr().unwrap().to_string(), "acct");
+    let (tx, mut accepted) = mpsc::unbounded_channel();
+    tokio::spawn(validating_sv1_pool(listener, tx));
+    let ctx = sv2_ctx().await;
+    let registry = ctx.registry.clone();
+    register_rig(&ctx.sellers, RIG, pool).await;
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = proxy.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (sock, peer) = proxy.accept().await.unwrap();
+        let _ = crate::proto::relay::handle_seller_miner(sock, peer.to_string(), ctx).await;
+    });
+    let (r, mut w) = TcpStream::connect(addr).await.unwrap().into_split();
+    let mut lines = BufReader::new(r).lines();
+    let hello = json!({"id": 1, "method": "mining.subscribe", "params": []});
+    let login = json!({"id": 2, "method": "mining.authorize", "params": [RIG, "x"]});
+    w.write_all(format!("{hello}\n{login}\n").as_bytes())
+        .await
+        .unwrap();
+    let told = sv1_read_until(&mut lines, |v| v["id"] == json!(1)).await;
+    let job = sv1_read_until(&mut lines, |v| v["method"] == json!("mining.notify")).await;
+    let job = &job["params"];
+    // What the miner does with what it was told.
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let size = told["result"][2].as_u64().unwrap() as usize;
+    let extranonce2 = "5a".repeat(size);
+    let extranonce = hex_bytes(&(text(&told["result"][1]) + &extranonce2));
+    let (c1, c2) = (hex_bytes(&text(&job[2])), hex_bytes(&text(&job[3])));
+    let root = merkle_root_from_path(&c1, &c2, &extranonce, &Vec::<Vec<u8>>::new()).unwrap();
+    let field = |v: &Value| u32::from_str_radix(v.as_str().unwrap(), 16).unwrap();
+    let target = translate::target_from_difficulty(1e-9).to_vec();
+    let valid = |nonce: &u32| {
+        let mut header = field(&job[5]).to_le_bytes().to_vec();
+        header.extend_from_slice(&[0x11; 32]);
+        header.extend_from_slice(&root);
+        for word in [field(&job[7]), field(&job[6]), *nonce] {
+            header.extend_from_slice(&word.to_le_bytes());
+        }
+        le_leq(&sha256d::Hash::hash(&header).to_byte_array(), &target)
+    };
+    let nonce = (0..5_000_000).find(valid).expect("a share");
+    let share = json!({"id": 3, "method": "mining.submit", "params": [
+        RIG, job[0], extranonce2, job[7], format!("{nonce:08x}")
+    ]});
+    w.write_all(format!("{share}\n").as_bytes()).await.unwrap();
+    let accepted = tokio::time::timeout(Duration::from_secs(5), accepted.recv()).await;
+    assert_eq!(accepted.expect("no share at the pool"), Some(true));
+    let answer = sv1_read_until(&mut lines, |v| v["id"] == json!(3)).await;
+    assert_eq!(answer["result"], json!(true));
+    // The proxy proved it as well.
+    let status = registry.aggregated_status(RIG).await.unwrap();
+    assert!(status.hashrate_hs > 0.0);
 }

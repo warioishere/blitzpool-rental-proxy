@@ -79,15 +79,6 @@ pub enum AnySession {
 }
 
 impl AnySession {
-    /// The session's routing, if `generation` is still its active upstream.
-    async fn routing_if_active(&self, generation: u64) -> Option<Routing> {
-        match self {
-            AnySession::Sv1(s) => s.routing_if_active(generation).await,
-            // One upstream for life.
-            AnySession::Sv2(s) => Some(s.upstream().await.0),
-        }
-    }
-
     /// The session's routing and the pool it relays to, read together.
     pub async fn upstream(&self) -> (Routing, UpstreamTarget) {
         match self {
@@ -100,12 +91,6 @@ impl AnySession {
     /// the one it idles on. An order that is over leaves nothing to wait for:
     /// the miners are to go where they belong now.
     async fn pool_is_back(&self, routing: &Routing, pool: &UpstreamTarget) -> anyhow::Result<()> {
-        if let AnySession::Sv1(s) = self {
-            // Still on its bootstrap handshake: a fresh one is all it needs.
-            if !s.is_logged_in().await {
-                return Ok(());
-            }
-        }
         let worker = self.status().await.worker;
         let try_pool = |target: UpstreamTarget| {
             let account = crate::proto::relay::upstream_worker(&target.user, &worker);
@@ -123,7 +108,11 @@ impl AnySession {
         };
         match self.orders().get(order_id).await? {
             Some(order) if order.is_live(crate::orders::now_ms()) => {
-                self.orders().connect(&order, try_pool).await.map(drop)
+                let pools = (&order.target, order.fallback.as_ref());
+                self.orders()
+                    .connect(order_id, pools, try_pool)
+                    .await
+                    .map(drop)
             }
             _ => Ok(()),
         }
@@ -200,46 +189,34 @@ pub async fn reconnect_worker(
 /// the seller's idle pool while idle), and then reconnect them.
 ///
 /// The reconnect is the same rule every operator path follows: a miner gets a
-/// new pool through a fresh handshake, never through a live re-point. A
-/// re-point cannot carry everything the miner needs (SV2 has no message for
-/// the extranonce *size* a channel was opened with), and miners that ignore a
-/// mid-session extranonce change keep hashing work the pool rejects.
+/// new pool through a fresh handshake, on a fresh session.
 ///
-/// Readers report their generation on `died_rx` when their pool connection
-/// ends; a report for a generation that is no longer active (an SV1 miner was
-/// switched since) is ignored. Nothing is done for a rig without miners: the
-/// next one to come builds a fresh rig. A drop while rented counts toward the
-/// order's pool health ([`crate::orders::OrderStore::note_upstream_drop`]).
-pub async fn supervise_upstream(session: AnySession, mut died_rx: mpsc::UnboundedReceiver<u64>) {
+/// `died` tells of the drop. Nothing is done for a rig without miners: the next
+/// one to come builds a fresh rig. A drop while rented counts toward the order's
+/// pool health ([`crate::orders::OrderStore::note_upstream_drop`]).
+pub async fn supervise_upstream(session: AnySession, mut died: mpsc::UnboundedReceiver<()>) {
+    // One upstream for life, so there is one drop to handle.
+    if died.recv().await.is_none() || session.is_deserted().await {
+        return;
+    }
     let protocol = session.protocol();
-    while let Some(gen) = died_rx.recv().await {
-        let Some(routing) = session.routing_if_active(gen).await else {
-            continue;
-        };
-        if session.is_deserted().await {
-            continue;
-        }
-        if let Some(order_id) = routing.order_id() {
-            session.orders().note_upstream_drop(order_id);
-        }
-        warn!(gen, ?protocol, "upstream dropped; waiting for a pool");
-        let mut backoff = Duration::from_millis(500);
-        let (_, pool) = session.upstream().await;
-        while let Some(routing) = session.routing_if_active(gen).await {
-            if session.is_deserted().await {
-                break;
+    let (routing, pool) = session.upstream().await;
+    if let Some(order_id) = routing.order_id() {
+        session.orders().note_upstream_drop(order_id);
+    }
+    warn!(?protocol, pool = %pool.url, "upstream dropped; waiting for a pool");
+    let mut backoff = Duration::from_millis(500);
+    while !session.is_deserted().await {
+        match session.pool_is_back(&routing, &pool).await {
+            Ok(()) => {
+                info!(?protocol, "pool is back: reconnecting miners");
+                session.force_reconnect();
+                return;
             }
-            match session.pool_is_back(&routing, &pool).await {
-                Ok(()) => {
-                    session.force_reconnect();
-                    info!(gen, ?protocol, "pool is back: reconnecting miners");
-                    break;
-                }
-                Err(e) => {
-                    warn!(?protocol, error = %format_args!("{e:#}"), "no pool yet; backing off");
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
-                }
+            Err(e) => {
+                warn!(?protocol, error = %format_args!("{e:#}"), "no pool yet; backing off");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
             }
         }
     }

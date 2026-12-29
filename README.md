@@ -54,13 +54,17 @@ connection decides which relay serves it.
 
 ### The one hard problem: switching upstream
 
-A new upstream hands out a different extranonce + difficulty. Every pool
-change the miner did not start (idle-pool edit, rent start, rent end, and
-recovery after the upstream pool dropped) **forces the miner to reconnect**,
-so it re-handshakes cleanly against the new upstream, with the correct
-extranonce and difficulty from the first job. A live re-point cannot carry
-everything (SV2 has no message for a channel's extranonce *size*), and a miner
-that silently ignores one wastes every share.
+A new upstream hands out a different extranonce + difficulty. Every pool change
+(idle-pool edit, rent start, rent end, and recovery after the upstream pool
+dropped) **forces the miner to reconnect**, so it re-handshakes cleanly. A live
+re-point cannot carry everything (SV2 has no message for a channel's extranonce
+*size*), and a miner that silently ignores one wastes every share.
+
+An SV1 miner asks for its extranonce before it names its worker, and only the
+worker tells which pool it goes to. The proxy therefore gives every SV1 miner an
+extranonce of its own (1 byte, plus 4 for the miner to roll) and carries the
+pool's in the coinbase of each job. A pool must leave its miners at least 5 bytes
+of extranonce2 to serve an SV1 miner; the pool probe checks that.
 
 ## Build
 
@@ -80,8 +84,6 @@ does, so run it under something that restarts it.
 | Variable | Default | |
 |---|---|---|
 | `RENTAL_PROXY_LISTEN` | `0.0.0.0:3333` | port for the miners, SV1 and SV2 |
-| `RENTAL_PROXY_POOL_URL` | unset | `host:port` of the pool SV1 miners handshake with before their worker is known; unset = no SV1 miners |
-| `RENTAL_PROXY_POOL_USER`, `_PASS`, `_AUTHORITY` | | account, password (default `x`) and SV2 authority key at that pool |
 | `RENTAL_PROXY_SV2_SECRET_FILE` | unset | file with the proxy's SV2 key, created on the first start; unset = a new key on every start |
 | `RENTAL_PROXY_SV2_SECRET` | unset | the key itself, instead of a file |
 | `RENTAL_PROXY_DB` | `sqlite://rental-proxy.db` | state database |

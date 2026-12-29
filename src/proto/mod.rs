@@ -17,9 +17,9 @@ use std::time::Duration;
 use anyhow::Context;
 use tokio::net::TcpStream;
 
-use crate::orders::OrderStore;
+use crate::orders::{now_ms, OrderStore};
 use crate::registry::Registry;
-use crate::session::UpstreamTarget;
+use crate::session::{Routing, UpstreamTarget};
 use crate::store::SellerStore;
 
 pub mod detect;
@@ -80,19 +80,11 @@ pub(crate) fn prepare(tcp: &TcpStream) -> std::io::Result<()> {
     socket.set_tcp_user_timeout(Some(DEAD_PATH_TIMEOUT))
 }
 
-/// Shared, protocol-independent state handed to every connection handler.
+/// Shared, protocol-independent state handed to every connection handler. The
+/// proxy is **register-only**: only workers with a registered rig or an active
+/// rental are served.
 #[derive(Clone)]
 pub struct ProxyContext {
-    /// Optional SV1 handshake-bootstrap pool. The proxy is **register-only**:
-    /// only workers with a registered rig (or an active rental) are served;
-    /// unregistered miners are rejected. SV2 needs nothing here (it learns the
-    /// worker from `OpenMiningChannel` before connecting upstream). SV1 must
-    /// answer `mining.subscribe` (extranonce) *before* the worker is known at
-    /// `mining.authorize`, so it needs a bootstrap pool to source that
-    /// extranonce; `None` ⇒ SV1 is unavailable, SV2 still works. The proxy
-    /// subscribes there without logging in; the miner's authorize moves it
-    /// onto a connection that carries its worker, or drops it.
-    pub default_target: Option<UpstreamTarget>,
     /// Live sessions, keyed by worker name (for the control API + rentals).
     pub registry: Arc<Registry>,
     /// Per-worker default pools configured by sellers.
@@ -102,6 +94,70 @@ pub struct ProxyContext {
     /// Bundle-target SV2 rig per worker, so several same-rig SV2 miners share one
     /// upstream (one group of N channels) instead of one upstream each.
     pub sv2_rigs: Arc<sv2::relay::Sv2RigRegistry>,
+}
+
+/// Where a worker is to mine.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Place {
+    /// On the pools of its active rental.
+    Rental {
+        order_id: String,
+        target: UpstreamTarget,
+        fallback: Option<UpstreamTarget>,
+    },
+    /// On its rig's own pool.
+    Idle(UpstreamTarget),
+}
+
+impl Place {
+    pub fn routing(&self) -> Routing {
+        match self {
+            Place::Rental { order_id, .. } => Routing::Rented {
+                order_id: order_id.clone(),
+            },
+            Place::Idle(_) => Routing::Idle,
+        }
+    }
+}
+
+impl ProxyContext {
+    /// Where `worker` mines now, `None` when it is not registered. A rented rig
+    /// is served while the buyer's order runs, whether or not its row is there.
+    pub async fn place(&self, worker: &str) -> sqlx::Result<Option<Place>> {
+        let order = self.orders.active_for_worker(worker, now_ms()).await?;
+        if let Some(order) = order {
+            return Ok(Some(Place::Rental {
+                order_id: order.id,
+                target: order.target,
+                fallback: order.fallback,
+            }));
+        }
+        Ok(self.sellers.default_pool(worker).await?.map(Place::Idle))
+    }
+
+    /// Run `connect` against the pools of `place` until one takes the
+    /// connection. Returns that pool and what `connect` returned for it.
+    pub async fn connect<F, Fut, T>(
+        &self,
+        place: &Place,
+        mut connect: F,
+    ) -> anyhow::Result<(UpstreamTarget, T)>
+    where
+        F: FnMut(UpstreamTarget) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<T>>,
+    {
+        match place {
+            Place::Rental {
+                order_id,
+                target,
+                fallback,
+            } => {
+                let pools = (target, fallback.as_ref());
+                self.orders.connect(order_id, pools, connect).await
+            }
+            Place::Idle(pool) => Ok((pool.clone(), connect(pool.clone()).await?)),
+        }
+    }
 }
 
 #[cfg(test)]
