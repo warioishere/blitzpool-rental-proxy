@@ -162,6 +162,16 @@ impl RpcMessage {
         Self::response(id, result)
     }
 
+    /// The extranonce1 and extranonce2 size of a `mining.set_extranonce`.
+    fn extranonce(&self) -> Option<(String, u32)> {
+        if self.method.as_deref() != Some("mining.set_extranonce") {
+            return None;
+        }
+        let params = self.params.as_ref()?;
+        let size = u32::try_from(params.get(1)?.as_u64()?).ok()?;
+        Some((params.get(0)?.as_str()?.to_string(), size))
+    }
+
     /// The bits of a `mining.set_version_mask`, as far as the proxy lets miners
     /// roll them.
     pub fn version_mask(&self) -> Option<u32> {
@@ -289,8 +299,9 @@ pub async fn handshake_over(
         configured = Some(answer.version_rolling());
         answer = read_response(&mut read, &mut prelude, LOGIN_TIMEOUT).await?;
     }
-    let (extranonce1, extranonce2_size) =
+    let (mut extranonce1, mut extranonce2_size) =
         parse_subscribe_result(&answer).ok_or_else(|| anyhow::anyhow!("bad subscribe result"))?;
+    let subscribed = prelude.len();
 
     if let Some(worker) = authorize_as {
         let auth = RpcMessage::request(
@@ -307,6 +318,18 @@ pub async fn handshake_over(
         }
         answer.check_authorized()?;
     }
+
+    // One the pool changed during the login is the connection's own from here
+    // on: nobody has seen the first.
+    let mut at = 0;
+    prelude.retain(|line| {
+        at += 1;
+        let changed = RpcMessage::parse(line).ok().and_then(|m| m.extranonce());
+        if let (Some(changed), true) = (&changed, at > subscribed) {
+            (extranonce1, extranonce2_size) = changed.clone();
+        }
+        changed.is_none()
+    });
 
     Ok(PoolConn {
         read,
@@ -433,10 +456,7 @@ mod tests {
     /// rejected as "Difficulty too low".
     /// Handshake with a pool that answers the hello and the login with these
     /// lines.
-    async fn handshake_with(
-        hello: &'static str,
-        login: &'static str,
-    ) -> anyhow::Result<VersionRolling> {
+    async fn handshake_with(hello: &'static str, login: &'static str) -> anyhow::Result<PoolConn> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = UpstreamTarget {
             url: listener.local_addr().unwrap().to_string(),
@@ -454,8 +474,24 @@ mod tests {
             }
             lines.next_line().await.unwrap();
         });
-        let conn = connect_pool(&target, Some("w")).await?;
-        Ok(conn.version_rolling)
+        connect_pool(&target, Some("w")).await
+    }
+
+    #[tokio::test]
+    async fn an_extranonce_changed_during_the_login_is_the_connections_own() {
+        let login = concat!(
+            r#"{"id":null,"method":"mining.set_extranonce","params":["cafebabe",6]}"#,
+            "\n",
+            r#"{"id":null,"method":"mining.set_difficulty","params":[512]}"#,
+            "\n",
+            r#"{"id":3,"result":true,"error":null}"#,
+            "\n"
+        );
+        let hello = concat!(r#"{"id":2,"result":[[],"deadbeef",4],"error":null}"#, "\n");
+        let conn = handshake_with(hello, login).await.unwrap();
+        let extranonce = (conn.extranonce1.as_str(), conn.extranonce2_size);
+        assert_eq!(extranonce, ("cafebabe", 6));
+        assert_eq!(conn.prelude.len(), 1, "{:?}", conn.prelude);
     }
 
     #[tokio::test]
@@ -477,11 +513,11 @@ mod tests {
             (text(&[SUB, NO_ID]), text(&[AUTH]), Refused),
         ] {
             let got = handshake_with(hello, login).await;
-            assert_eq!(got.unwrap(), want, "{hello}");
+            assert_eq!(got.unwrap().version_rolling, want, "{hello}");
         }
         let refused = r#"{"id":3,"result":null,"error":[24,"Unauthorized",null]}"#;
         let err = handshake_with(text(&[SUB]), text(&[refused])).await;
-        assert!(err.unwrap_err().is::<crate::proto::LoginRefused>());
+        assert!(err.err().unwrap().is::<crate::proto::LoginRefused>());
     }
 
     #[tokio::test]

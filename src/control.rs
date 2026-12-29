@@ -138,6 +138,14 @@ impl AnySession {
         }
     }
 
+    /// Whether its last miner is gone, and the rig only waits for one to return.
+    async fn is_deserted(&self) -> bool {
+        match self {
+            AnySession::Sv1(_) => false,
+            AnySession::Sv2(s) => s.is_deserted().await,
+        }
+    }
+
     /// Drop the miner connection so it reconnects and re-resolves its upstream
     /// from current state. Callers MUST persist the new pool/rental state before
     /// calling this. Used for operator-initiated pool changes (idle-pool edit,
@@ -195,7 +203,8 @@ pub async fn reconnect_worker(
 /// Readers report their generation on `died_rx` when their pool connection
 /// ends; a report for a generation that is no longer active (an intentional
 /// swap happened since) is ignored, and a swap made elsewhere ends the retry.
-/// A drop while rented counts toward the order's pool health
+/// Nothing is done for a rig without miners: the next one to come builds a
+/// fresh rig. A drop while rented counts toward the order's pool health
 /// ([`crate::orders::OrderStore::note_upstream_drop`]).
 pub async fn supervise_upstream(session: AnySession, mut died_rx: mpsc::UnboundedReceiver<u64>) {
     let protocol = session.protocol();
@@ -203,6 +212,9 @@ pub async fn supervise_upstream(session: AnySession, mut died_rx: mpsc::Unbounde
         let Some(routing) = session.routing_if_active(gen).await else {
             continue;
         };
+        if session.is_deserted().await {
+            continue;
+        }
         if let Some(order_id) = routing.order_id() {
             session.orders().note_upstream_drop(order_id);
         }
@@ -213,6 +225,9 @@ pub async fn supervise_upstream(session: AnySession, mut died_rx: mpsc::Unbounde
         );
         let mut backoff = Duration::from_millis(500);
         while let Some(routing) = session.routing_if_active(gen).await {
+            if session.is_deserted().await {
+                break;
+            }
             let res = match routing.order_id() {
                 Some(order_id) => session.switch_to_order(order_id.to_string()).await,
                 None => session.revert().await,
@@ -228,7 +243,7 @@ pub async fn supervise_upstream(session: AnySession, mut died_rx: mpsc::Unbounde
                     break;
                 }
                 Err(e) => {
-                    warn!(?protocol, error = %e, "upstream reconnect failed; backing off");
+                    warn!(?protocol, error = %format_args!("{e:#}"), "upstream reconnect failed; backing off");
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                 }

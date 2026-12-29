@@ -231,7 +231,7 @@ impl ProbeFailure {
                 format!("{url} does not prove to be the SV2 pool of its key"),
             )),
             ProbeFailure::NotSv2(e) => {
-                debug!(url = %url, error = %e, "upstream not SV2; using SV1 translation");
+                debug!(url = %url, error = %format_args!("{e:#}"), "upstream not SV2; using SV1 translation");
                 Ok(())
             }
         }
@@ -406,6 +406,30 @@ fn spawn_upstream_reader(
 
 // ── session ─────────────────────────────────────────────────────────
 
+/// Which of a rig's miners have to reconnect.
+#[derive(Default)]
+struct Reconnect {
+    /// Goes up each time all of them have to.
+    all: u64,
+    /// Those that had to on their own, by member id. Ids are not used again.
+    members: Vec<u32>,
+}
+
+struct ReconnectSignal {
+    signal: watch::Receiver<Reconnect>,
+    /// [`Reconnect::all`] when this miner subscribed.
+    all: u64,
+}
+
+impl ReconnectSignal {
+    /// Wait until `member` has to reconnect.
+    async fn wait(&mut self, member: u32) {
+        let meant = |r: &Reconnect| r.all != self.all || r.members.contains(&member);
+        // An error means the rig is gone, and its miners with it.
+        let _ = self.signal.wait_for(meant).await;
+    }
+}
+
 struct ActiveUpstream {
     generation: u64,
     target: UpstreamTarget,
@@ -417,6 +441,9 @@ struct ActiveUpstream {
 /// One mining channel: the stable downstream id the miner sees, the current
 /// upstream id behind it, and the open spec (to re-open on a switch).
 struct Channel {
+    /// The extranonce prefix the pool gave the channel, on a Standard one all
+    /// of the extranonce.
+    extranonce_prefix: Vec<u8>,
     down_channel_id: u32,
     up_channel_id: u32,
     spec: OpenSpec,
@@ -455,6 +482,12 @@ struct SentShare {
 }
 
 impl Channel {
+    /// Whether a `CloseChannel` for the pool's id `up_cid`, a channel's or a
+    /// group's, ends this one.
+    fn is_closed_by(&self, up_cid: u32) -> bool {
+        self.up_channel_id == up_cid || (up_cid != 0 && self.pool_group_id == up_cid)
+    }
+
     /// Number a share for the pool, and wait for its answer. Returns the number.
     fn send_share(&mut self, share: SentShare) -> u32 {
         let seq = self.next_seq;
@@ -468,6 +501,8 @@ impl Channel {
     /// ungrouped (there is no SV2 group either).
     fn translated(down_cid: u32, owner: u32, spec: OpenSpec, gate: ShareGate) -> Self {
         Self {
+            // Not used: the SV1 side builds each job's coinbase.
+            extranonce_prefix: Vec::new(),
             down_channel_id: down_cid,
             up_channel_id: down_cid,
             spec,
@@ -643,21 +678,15 @@ impl Inner {
         }
     }
 
-    /// The share `seq` of the translated channel, and whether its gate measures
-    /// shares; `None` when it is not this upstream's any more.
-    fn take_translated(
-        &mut self,
-        generation: u64,
-        down_cid: u32,
-        seq: u32,
-    ) -> Option<(SentShare, bool)> {
+    /// The share `seq` of the translated channel, `None` when it is not this
+    /// upstream's any more.
+    fn take_translated(&mut self, generation: u64, down_cid: u32, seq: u32) -> Option<SentShare> {
         if generation != self.active.generation {
             return None;
         }
         let mut channels = self.channels.iter_mut();
         let c = channels.find(|c| c.down_channel_id == down_cid)?;
-        let share = take_one(&mut c.unanswered, seq)?;
-        Some((share, c.gate.is_tracking()))
+        take_one(&mut c.unanswered, seq)
     }
 
     /// Send a synthesized message to the one member of a translated rig.
@@ -668,15 +697,9 @@ impl Inner {
     }
 
     /// Book what the pool acknowledged.
-    fn book(&mut self, acked: Acked, by_gate: bool, orders: &OrderStore) {
-        self.delivery.book(
-            acked,
-            by_gate,
-            &self.routing,
-            self.upstream_alive,
-            &self.label,
-            orders,
-        );
+    fn book(&mut self, acked: Acked, orders: &OrderStore) {
+        self.delivery
+            .book(acked, &self.routing, &self.label, orders);
     }
 
     /// The pool answered the open `up_req`.
@@ -716,11 +739,44 @@ impl Inner {
             down_group_id,
             info.group_channel_id,
             gate,
+            info.extranonce_prefix,
         );
         if let (Ok(reply), Some(sink)) = (reply, self.member_sink(member)) {
             let _ = sink.send(reply);
         }
         info!(worker = %self.label, member, down_cid, up_cid = info.up_channel_id, down_group_id, "sv2 channel opened");
+    }
+
+    /// The pool ends its connection, or the last channel on it. When it had only
+    /// just begun, the rental tries its other pool first next time.
+    fn note_short_life(&self, orders: &crate::orders::OrderStore) {
+        // Not alive: left already, and counted. Without a channel a pool may
+        // well close the connection.
+        let in_use = self.upstream_alive && !self.channels.is_empty();
+        if in_use && self.installed.elapsed() < SHORT_LIVED {
+            if let Some(order_id) = self.routing.order_id() {
+                orders.leave_pool(order_id, &self.active.target, HANGS_UP);
+            }
+        }
+    }
+
+    /// The miners with neither a channel nor one being opened.
+    fn members_without_channel(&self) -> Vec<u32> {
+        let served = |m: u32| {
+            self.channels.iter().any(|c| c.owner == m)
+                || self.pending.values().any(|(owner, _)| *owner == m)
+        };
+        let members = self.members.keys().copied();
+        members.filter(|m| !served(*m)).collect()
+    }
+
+    /// The channel behind `up_cid` is closed, by either side, or each one of the
+    /// pool's group with that id.
+    fn remove_channel(&mut self, up_cid: u32) {
+        self.channels.retain(|c| !c.is_closed_by(up_cid));
+        let channels = &self.channels;
+        self.up_to_down
+            .retain(|up, _| channels.iter().any(|c| c.up_channel_id == *up));
     }
 
     /// Drop the opens still pending on the upstream being replaced, returning
@@ -752,9 +808,11 @@ impl Inner {
         down_group_id: u32,
         pool_group_id: u32,
         gate: ShareGate,
+        extranonce_prefix: Vec<u8>,
     ) {
         self.up_to_down.insert(up_cid, down_cid);
         self.channels.push(Channel {
+            extranonce_prefix,
             down_channel_id: down_cid,
             up_channel_id: up_cid,
             spec,
@@ -776,6 +834,56 @@ impl Inner {
             c.up_channel_id == up_cid
                 || (up_cid != 0 && c.up_group_id == up_cid && c.spec.is_extended())
         })
+    }
+
+    /// The Standard channels in the pool's group `group`.
+    fn standard_in_group(&mut self, group: u32) -> impl Iterator<Item = &mut Channel> {
+        self.channels.iter_mut().filter(move |c| {
+            group != 0
+                && c.pool_group_id == group
+                && c.up_channel_id != group
+                && !c.spec.is_extended()
+        })
+    }
+
+    /// A pool may send its jobs to the group alone and leave it to the other
+    /// side to work out what each Standard channel in it has to hash. The
+    /// miners behind the proxy cannot, so each gets its own job.
+    fn group_job_to_standard(&mut self, group: u32, job: &mining::NewExtendedMiningJobOwned) {
+        let mut jobs = Vec::new();
+        for c in self.standard_in_group(group) {
+            match translate::standard_job(job, c.down_channel_id, &c.extranonce_prefix) {
+                Ok(job) => {
+                    c.gate.on_standard_job(job.clone());
+                    jobs.push((c.owner, MiningOwned::NewMiningJob(job)));
+                }
+                Err(e) => {
+                    warn!(error = %format_args!("{e:#}"), "group job not usable for a standard channel")
+                }
+            }
+        }
+        self.send_all(jobs);
+    }
+
+    /// As [`Self::group_job_to_standard`], for the prev-hash that activates it.
+    fn group_prev_hash_to_standard(&mut self, group: u32, prev: &mining::SetNewPrevHashOwned) {
+        let mut prevs = Vec::new();
+        for c in self.standard_in_group(group) {
+            let mut prev = prev.clone();
+            prev.channel_id = c.down_channel_id;
+            c.gate.on_prev_hash(prev.clone());
+            prevs.push((c.owner, MiningOwned::SetNewPrevHash(prev)));
+        }
+        self.send_all(prevs);
+    }
+
+    /// Send each member its message.
+    fn send_all(&self, messages: Vec<(u32, MiningOwned)>) {
+        for (member, msg) in messages {
+            if let Some(sink) = self.member_sink(member) {
+                let _ = sink.send(wire::frame_from(AnyMessageOwned::Mining(msg)));
+            }
+        }
     }
 
     /// The channels a `SetTarget` addressed to upstream id `up_cid` concerns:
@@ -845,12 +953,11 @@ impl Inner {
     /// One downstream id PER upstream group: channels the pool put in different
     /// groups must stay in different groups downstream, or their jobs get
     /// crossed. Re-opens of the same upstream group reuse the id the miners of
-    /// that group already know. Returns `up_group_id` unchanged for non-Extended
-    /// or ungrouped (`group_channel_id == 0`) channels, leaving Standard channels
-    /// untouched.
+    /// that group already know. Returns 0 for ungrouped (`group_channel_id == 0`)
+    /// and for Standard channels, whose jobs all come to the channel itself.
     fn map_group(&mut self, up_group_id: u32, is_extended: bool) -> u32 {
         if !is_extended || up_group_id == 0 {
-            return up_group_id;
+            return 0;
         }
         if let Some(&down) = self.group_down.get(&up_group_id) {
             return down;
@@ -888,7 +995,7 @@ pub struct Sv2Session {
     /// receiver, so one signal drops all of them (`notify_one` woke exactly one
     /// member of a multi-miner rig), and the retained epoch means a member busy
     /// processing a frame between selects still sees the bump on its next poll.
-    reconnect: watch::Sender<u64>,
+    reconnect: watch::Sender<Reconnect>,
     /// Single-flight guard for [`Sv2Session::spawn_switch_retry`]: the task
     /// holds it for its lifetime, so several members attaching in the same
     /// second (one failed switch each) start one retry, not one per member.
@@ -948,21 +1055,36 @@ impl Sv2Session {
         // serve loop is between selects (processing a frame) still sees it —
         // and every member has its own receiver, so all of them break.
         self.reconnect
-            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+            .send_modify(|signal| signal.all = signal.all.wrapping_add(1));
+    }
+
+    /// As [`Self::force_reconnect`], for some of the rig's miners.
+    fn reconnect_members(&self, members: Vec<u32>) {
+        if !members.is_empty() {
+            self.reconnect
+                .send_modify(|signal| signal.members.extend(members));
+        }
     }
 
     /// Per-member reconnect-signal receiver for the serve loop. Subscribe
     /// BEFORE resolving order state: a change that fires after subscription is
     /// seen by `changed()`, and one that fired before was already persisted in
     /// the order store, so the fresh resolve right after subscription sees it.
-    fn subscribe_reconnect(&self) -> watch::Receiver<u64> {
-        self.reconnect.subscribe()
+    fn subscribe_reconnect(&self) -> ReconnectSignal {
+        let signal = self.reconnect.subscribe();
+        let all = signal.borrow().all;
+        ReconnectSignal { signal, all }
     }
 
     /// The session's routing and the pool it relays to, read together.
     pub async fn upstream(&self) -> (Routing, UpstreamTarget) {
         let i = self.inner.lock().await;
         (i.routing.clone(), i.active.target.clone())
+    }
+
+    /// See [`AnySession::is_deserted`].
+    pub async fn is_deserted(&self) -> bool {
+        self.inner.lock().await.members.is_empty()
     }
 
     /// The rig's routing, if `generation` is still its active upstream.
@@ -985,12 +1107,17 @@ impl Sv2Session {
     /// `desired` (the worker's active order, if any) or, without one, with the
     /// seller's `idle` pool: the state between a single-device rig's member
     /// leaving on a rent, cancel or idle-pool edit and reconnecting.
-    async fn is_empty_on_stale_routing(
+    async fn is_empty_and_stale(
         &self,
         desired: Option<&crate::orders::Order>,
         idle: Option<&UpstreamTarget>,
     ) -> bool {
         let i = self.inner.lock().await;
+        // Nobody reconnects a rig without miners, and those left on one whose
+        // channels are all closed are on their way out.
+        if !i.upstream_alive && (i.members.is_empty() || i.channels.is_empty()) {
+            return true;
+        }
         if !i.members.is_empty() {
             return false;
         }
@@ -1019,14 +1146,14 @@ impl Sv2Session {
             (Some(o), current) if current.as_deref() != Some(o.id.as_str()) => {
                 info!(order = %o.id, "attach: rig on stale upstream — switching to the active rental");
                 if let Err(e) = self.switch_to_order(o.id.clone()).await {
-                    warn!(order = %o.id, error = %e, "attach: switch to rental failed; bundling on current upstream, retrying in the background");
+                    warn!(order = %o.id, error = %format_args!("{e:#}"), "attach: switch to rental failed; bundling on current upstream, retrying in the background");
                     self.spawn_switch_retry(o.worker.clone());
                 }
             }
             (None, Some(stale)) => {
                 info!(order = %stale, "attach: rig still on an ended rental — reverting to the idle pool");
                 if let Err(e) = self.revert().await {
-                    warn!(error = %e, "attach: revert to idle failed; bundling on current upstream");
+                    warn!(error = %format_args!("{e:#}"), "attach: revert to idle failed; bundling on current upstream");
                 }
             }
             _ => {}
@@ -1084,9 +1211,9 @@ impl Sv2Session {
                     Err(e) => {
                         failures += 1;
                         if failures == SWITCH_RETRY_ESCALATE_AFTER {
-                            error!(order = %order.id, error = %e, failures, "attach retry: rental switch keeps failing; rig still mines for the seller");
+                            error!(order = %order.id, error = %format_args!("{e:#}"), failures, "attach retry: rental switch keeps failing; rig still mines for the seller");
                         } else {
-                            warn!(order = %order.id, error = %e, failures, "attach retry: rental switch failed; backing off");
+                            warn!(order = %order.id, error = %format_args!("{e:#}"), failures, "attach retry: rental switch failed; backing off");
                         }
                     }
                 }
@@ -1179,7 +1306,7 @@ impl Sv2Session {
                 &mut deferred,
             )
             .await
-            .map_err(|e| anyhow!("switch reopen channel {down_cid}: {e}"))?;
+            .with_context(|| format!("switch reopen channel {down_cid}"))?;
             up_to_down.insert(info.up_channel_id, *down_cid);
             // Remap the new pool's group id onto the downstream group id THIS
             // channel's miner already knows, so its group-broadcast jobs keep
@@ -1210,6 +1337,7 @@ impl Sv2Session {
                 )
                 .with_device(*device);
             new_channels.push(Channel {
+                extranonce_prefix: info.extranonce_prefix.clone(),
                 down_channel_id: *down_cid,
                 up_channel_id: info.up_channel_id,
                 spec: spec.clone(),
@@ -1359,6 +1487,7 @@ impl Sv2Session {
                     for c in i.channels_for_up(up_cid) {
                         c.gate.on_extended_job(job.clone());
                     }
+                    i.group_job_to_standard(up_cid, &job);
                 }
             }
             mining::MESSAGE_TYPE_NEW_MINING_JOB => {
@@ -1373,12 +1502,14 @@ impl Sv2Session {
                     for c in i.channels_for_up(up_cid) {
                         c.gate.on_prev_hash(prev.clone());
                     }
+                    i.group_prev_hash_to_standard(up_cid, &prev);
                 }
             }
             mining::MESSAGE_TYPE_SET_EXTRANONCE_PREFIX => {
                 if let Some(prefix) = parse_set_extranonce_prefix(&mut frame) {
                     for c in i.channels_for_up(up_cid) {
                         c.gate.set_extranonce_prefix(prefix.clone());
+                        c.extranonce_prefix.clone_from(&prefix);
                     }
                 }
             }
@@ -1435,8 +1566,7 @@ impl Sv2Session {
                     wire::rewrite_sequence_number(&mut frame, last.miner_seq);
                 }
                 let worth = acked.iter().map(|share| share.worth).collect();
-                let by_gate = c.gate.is_tracking();
-                inner.book(Acked::new(worth, count), by_gate, &self.orders);
+                inner.book(Acked::new(worth, count), &self.orders);
             }
         }
 
@@ -1444,6 +1574,9 @@ impl Sv2Session {
         // (the pool's group-broadcast job + prev-hash) goes to the members of THAT
         // group; a per-channel frame routes only to its owner.
         let recipients = i.group_recipients(up_cid);
+        // A Standard miner knows of no group, so it hears of its channel's end.
+        let standard = i.standard_in_group(up_cid);
+        let standard: Vec<_> = standard.map(|c| (c.down_channel_id, c.owner)).collect();
         if !recipients.is_empty() {
             // Group-broadcast job. Only Extended channels are grouped — Standard
             // members are ungrouped, get their work per channel, and must NOT
@@ -1465,12 +1598,36 @@ impl Sv2Session {
         } else if let Some(&down_cid) = i.up_to_down.get(&up_cid) {
             wire::rewrite_channel_id(&mut frame, down_cid);
             if let Some(sink) = i.member_sink_for_up(up_cid) {
-                let _ = sink.send(frame);
+                let _ = sink.send(frame.clone());
             } else {
                 debug!(up_cid, down_cid, "no member owns this channel; dropping");
             }
-        } else {
+        } else if standard.is_empty() {
             debug!(up_cid, "no channel mapping for upstream frame; dropping");
+        }
+        if mt == mining::MESSAGE_TYPE_CLOSE_CHANNEL {
+            for (down_cid, owner) in standard {
+                wire::rewrite_channel_id(&mut frame, down_cid);
+                if let Some(sink) = i.member_sink(owner) {
+                    let _ = sink.send(frame.clone());
+                }
+            }
+            let before = i.channels.len();
+            let closes = |c: &&Channel| c.is_closed_by(up_cid);
+            if before > 0 && i.channels.iter().filter(closes).count() == before {
+                i.note_short_life(&self.orders);
+            }
+            i.remove_channel(up_cid);
+            // Told or not, a miner may leave it at that. Dropped, it comes back
+            // and gets a channel.
+            self.reconnect_members(i.members_without_channel());
+            if i.channels.is_empty() && !i.members.is_empty() {
+                // Here again only if the fallback is no better.
+                warn!(worker = %i.label, "the pool closed the rig's last channel");
+                i.upstream_alive = false;
+                i.active.reader.abort();
+                let _ = self.died_tx.send(generation);
+            }
         }
     }
 
@@ -1489,15 +1646,8 @@ impl Sv2Session {
     async fn mark_upstream_dead(&self, generation: u64) {
         let mut i = self.inner.lock().await;
         if i.active.generation == generation {
-            // Not alive: left already, and counted. Without a channel a pool may
-            // well close the connection.
-            let was_alive = std::mem::replace(&mut i.upstream_alive, false);
-            let in_use = was_alive && !i.channels.is_empty();
-            if in_use && i.installed.elapsed() < SHORT_LIVED {
-                if let Some(order_id) = i.routing.order_id() {
-                    self.orders.leave_pool(order_id, &i.active.target, HANGS_UP);
-                }
-            }
+            i.note_short_life(&self.orders);
+            i.upstream_alive = false;
         }
     }
 
@@ -1543,7 +1693,7 @@ impl Sv2Session {
         let member = i.add_member(sink);
         let answer = i.open_upstream_channel(member, spec).unwrap_or_else(|e| {
             // The connection is gone: as good as a refusal.
-            warn!(error = %e, "attach: additional channel open failed");
+            warn!(error = %format_args!("{e:#}"), "attach: additional channel open failed");
             let (refuse, answer) = oneshot::channel();
             let _ = refuse.send(false);
             (i.active.generation, 0, answer)
@@ -1764,7 +1914,7 @@ fn spawn_sv1_translate_writer(
             let line = match submit {
                 Ok(submit) => translate::submit_to_line(submit),
                 Err(e) => {
-                    debug!(error = %e, "sv2→sv1 submit not translatable");
+                    debug!(error = %format_args!("{e:#}"), "sv2→sv1 submit not translatable");
                     session
                         .refuse_untranslatable(generation, down_cid, seq)
                         .await;
@@ -1808,6 +1958,12 @@ fn spawn_sv1_translate_reader(
             if let Some(why) = RpcMessage::parse(l).ok().and_then(|m| m.ends_upstream()) {
                 session.leave_pool(generation, why).await;
                 break why.to_string();
+            }
+            if RpcMessage::parse(l)
+                .is_ok_and(|m| m.method.as_deref() == Some("mining.set_extranonce"))
+            {
+                // The translated channel is built around the old one.
+                break "the pool changes the extranonce".to_string();
             }
             handle_sv1_line(&session, generation, &state, down_cid, l).await;
         };
@@ -1895,7 +2051,7 @@ async fn handle_sv1_line(
                     .track_translate_job(generation, down_cid, job, prev, frames)
                     .await;
             }
-            Err(e) => warn!(error = %e, "sv1→sv2 job translation failed"),
+            Err(e) => warn!(error = %format_args!("{e:#}"), "sv1→sv2 job translation failed"),
         }
         return;
     }
@@ -2003,12 +2159,12 @@ impl Sv2Session {
     ) {
         let mut guard = self.inner.lock().await;
         let i = &mut *guard;
-        let Some((share, by_gate)) = i.take_translated(generation, down_cid, seq) else {
+        let Some(share) = i.take_translated(generation, down_cid, seq) else {
             return;
         };
         let answer = match rejected {
             None => {
-                i.book(Acked::new(vec![share.worth], 1), by_gate, &self.orders);
+                i.book(Acked::new(vec![share.worth], 1), &self.orders);
                 // Work units, like the proxy's own answers on this channel.
                 MiningOwned::SubmitSharesSuccess(mining::SubmitSharesSuccess {
                     channel_id: down_cid,
@@ -2032,7 +2188,7 @@ impl Sv2Session {
     /// the miner is told and nothing waits for an answer.
     async fn refuse_untranslatable(&self, generation: u64, down_cid: u32, seq: u32) {
         let mut i = self.inner.lock().await;
-        if let Some((share, _)) = i.take_translated(generation, down_cid, seq) {
+        if let Some(share) = i.take_translated(generation, down_cid, seq) {
             i.send_translated(share_rejected(down_cid, share.miner_seq));
         }
     }
@@ -2162,7 +2318,7 @@ impl Sv2Session {
         };
         let conn = connect_sv1_upstream(&target, &up_ident, &spec)
             .await
-            .map_err(|e| anyhow!("switch to {}: {e}", target.url))?;
+            .with_context(|| format!("switch to {}", target.url))?;
         let pool_target = conn.initial_diff.map(translate::target_from_difficulty);
         let gate = spec
             .gate(
@@ -2473,7 +2629,7 @@ pub async fn handle_seller_miner_sv2(
     let attached = match (rig, rig_rx) {
         (Some(rig), Some(reconnect_rx)) => {
             if rig
-                .is_empty_on_stale_routing(active_order.as_ref(), idle_target.as_ref())
+                .is_empty_and_stale(active_order.as_ref(), idle_target.as_ref())
                 .await
             {
                 // A memberless rig only exists to keep its upstream warm for
@@ -2484,6 +2640,7 @@ pub async fn handle_seller_miner_sv2(
                 // upstream is built around a channel, and an empty rig has
                 // none), and the miner would bundle onto the idle pool until a
                 // retry moves the rig and drops it a second time.
+                rig.force_reconnect();
                 retire_rig(&ctx.sv2_rigs, &ctx.registry, &rig, &worker).await;
                 info!(%peer, %worker, "empty rig on a stale upstream retired; connecting fresh");
                 None
@@ -2519,7 +2676,7 @@ pub async fn handle_seller_miner_sv2(
                 switch: Mutex::new(()),
                 died_tx,
                 orders: ctx.orders.clone(),
-                reconnect: watch::channel(0).0,
+                reconnect: watch::channel(Reconnect::default()).0,
                 retry_switch: Arc::new(Mutex::new(())),
                 inner: Mutex::new(Inner {
                     active: ActiveUpstream {
@@ -2657,8 +2814,8 @@ pub async fn handle_seller_miner_sv2(
                 biased;
                 // Operator-initiated pool change → close the connection so the
                 // miner reconnects and re-handshakes against the new upstream.
-                _ = reconnect_rx.changed() => {
-                    info!(%peer, %worker, "forcing miner reconnect for pool change");
+                _ = reconnect_rx.wait(member_id) => {
+                    info!(%peer, %worker, "making the miner reconnect");
                     break;
                 }
                 read = down_read.read_frame() => match read {
@@ -2702,7 +2859,7 @@ pub async fn handle_seller_miner_sv2(
                             let (ctx, rig) = (ctx.clone(), session.clone());
                             tokio::spawn(watch_open(ctx, rig, worker.clone(), answer));
                         }
-                        Err(e) => warn!(%worker, error = %e, "additional channel open failed"),
+                        Err(e) => warn!(%worker, error = %format_args!("{e:#}"), "additional channel open failed"),
                     }
                 }
             } else if wire::is_channel_scoped(mt) {
@@ -2796,6 +2953,13 @@ pub async fn handle_seller_miner_sv2(
                         }
                         wire::rewrite_channel_id(&mut frame, up_cid);
                         let _ = i.active.to_up.send(frame);
+                        if mt == mining::MESSAGE_TYPE_CLOSE_CHANNEL {
+                            i.remove_channel(up_cid);
+                            if i.translating {
+                                // The upstream was made for this one channel.
+                                break;
+                            }
+                        }
                     } else {
                         debug!(
                             down_cid,
@@ -2814,7 +2978,7 @@ pub async fn handle_seller_miner_sv2(
     }
     .await;
     if let Err(e) = result {
-        debug!(%peer, error = %e, "sv2 downstream ended");
+        debug!(%peer, error = %format_args!("{e:#}"), "sv2 downstream ended");
     }
 
     // Teardown: detach this member (close its channels on the shared upstream so

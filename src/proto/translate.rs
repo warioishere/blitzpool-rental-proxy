@@ -272,6 +272,29 @@ pub fn sv1_notify_to_sv2_standard_job(
     Ok((job, prev_hash))
 }
 
+/// The job of a Standard channel out of its group's `job`: the coinbase with the
+/// channel's `extranonce_prefix`, folded up to the merkle root.
+pub fn standard_job(
+    job: &NewExtendedMiningJobOwned,
+    channel_id: u32,
+    extranonce_prefix: &[u8],
+) -> Result<NewMiningJobOwned> {
+    let root = merkle_root_from_path(
+        job.coinbase_tx_prefix.as_bytes(),
+        job.coinbase_tx_suffix.as_bytes(),
+        extranonce_prefix,
+        job.merkle_path.as_slice(),
+    )
+    .ok_or_else(|| anyhow!("coinbase did not deserialize as a transaction"))?;
+    Ok(NewMiningJobOwned {
+        channel_id,
+        job_id: job.job_id,
+        ntime_start: job.ntime_start.clone(),
+        version: job.version,
+        merkle_root: U256Owned::from(root),
+    })
+}
+
 /// Convert an SV2 `SubmitSharesStandard` into an SV1 `mining.submit`. The
 /// `extranonce2` is the one the proxy chose when it built that job's coinbase
 /// (a Standard submit carries no extranonce — the miner never saw it).

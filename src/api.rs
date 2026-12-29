@@ -465,7 +465,7 @@ fn order_json(o: &crate::orders::Order) -> Value {
 }
 
 async fn list_orders(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let orders = s.orders.list().await.map_err(db_error)?;
+    let orders = s.orders.list_billed().await.map_err(db_error)?;
     let orders: Vec<Value> = orders.iter().map(order_json).collect();
     Ok(Json(json!({ "orders": orders })))
 }
@@ -474,7 +474,7 @@ async fn get_order(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    match s.orders.get(&id).await.map_err(db_error)? {
+    match s.orders.get_billed(&id).await.map_err(db_error)? {
         Some(o) => Ok(Json(order_json(&o))),
         None => Err((StatusCode::NOT_FOUND, "order not found".into())),
     }
@@ -1495,6 +1495,41 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(app.oneshot(del()).await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_ended_order_reads_as_active_until_its_last_work_is_booked() {
+        let (app, orders) = app_with_orders().await;
+        let order = orders
+            .create("bc1qA.rig1".to_string(), buyer_target(), None, 1, 1.0, 0.0)
+            .await
+            .unwrap();
+        orders.note_share(&order.id, now_ms());
+        let read = || async {
+            let mut read = Vec::new();
+            for path in [
+                "/api/orders".to_string(),
+                format!("/api/orders/{}", order.id),
+            ] {
+                let req = Request::get(path)
+                    .header("authorization", BEARER)
+                    .body(Body::empty())
+                    .unwrap();
+                let v = body_json(app.clone().oneshot(req).await.unwrap()).await;
+                let v = v["orders"].get(0).unwrap_or(&v).clone();
+                assert_eq!(v["last_share_ms"].is_null(), v["status"] != "active");
+                read.push((v["status"].clone(), v["accepted_shares"].clone()));
+            }
+            assert_eq!(read[0], read[1]);
+            read.remove(0)
+        };
+        assert_eq!(orders.take_finished(now_ms()).await.len(), 1);
+        // Accepted while the miners were being taken off.
+        orders.add_work(&order.id, 1_000.0, 1);
+        assert_eq!(read().await, (json!("active"), json!(0)));
+        orders.close_booked().await;
+        orders.take_finished(now_ms()).await;
+        assert_eq!(read().await, (json!("ended"), json!(1)));
     }
 
     #[tokio::test]

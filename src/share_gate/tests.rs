@@ -725,3 +725,31 @@ fn a_share_is_rebuilt_with_the_mask_its_job_was_sent_under() {
     let verdict = g.check(&share);
     assert!(verdict.measured().is_some(), "{verdict:?}");
 }
+
+#[test]
+fn a_job_that_cannot_be_tracked_is_not_forgotten_among_others() {
+    let hidden = |id| NewExtendedMiningJobOwned {
+        ntime_start: Sv2OptionOwned::new(Some(NTIME - 1_000)),
+        ..job(id)
+    };
+    let mut g = gate();
+    for id in 2..200 {
+        g.on_extended_job(hidden(id));
+        assert!(!g.follows(2), "after job {id}");
+    }
+    // A pool that sends one now and then is followed for as long as it likes.
+    let mut g = gate();
+    for id in 1..200 {
+        g.on_extended_job(hidden(1_000 + id));
+        g.on_extended_job(job(id));
+        g.on_prev_hash(prev_hash(id));
+        assert!(g.follows(id));
+    }
+}
+
+#[test]
+fn a_prefix_the_gate_cannot_take_ends_the_tracking() {
+    let mut g = gate();
+    g.set_extranonce_prefix(vec![0xee; 31]);
+    assert!(!g.follows(1));
+}

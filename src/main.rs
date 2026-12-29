@@ -208,7 +208,7 @@ async fn accept_loop(listener: TcpListener, ctx: ProxyContext, keys: proto::sv2:
                 proto::sv2::relay::handle_seller_miner_sv2(sock, peer.clone(), ctx, keys).await
             };
             if let Err(e) = result {
-                warn!(%peer, error = %e, "session ended with error");
+                warn!(%peer, error = %format_args!("{e:#}"), "session ended with error");
             }
         });
     }

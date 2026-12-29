@@ -5193,8 +5193,10 @@ async fn a_rig_on_its_rentals_fallback_moves_back_to_the_primary_through_a_fresh
     assert_eq!(r, round(true, true), "pass 3 of 3");
     await_closed(&mut m1).await;
 
-    // The primary is gone again by the time the miner reconnects.
+    // The primary is gone again by the time the miner reconnects, a round later.
     primary_up.store(false, Ordering::SeqCst);
+    let r = failback.round(&orders, &registry, &sv2_rigs, None).await;
+    assert_eq!(r, round(false, false), "the rig is away");
     let (mut m2, p) = connect().await;
     assert_eq!(p, vec![0xFB; 4], "the move did not hold");
     let r = failback.round(&orders, &registry, &sv2_rigs, None).await;
@@ -6223,5 +6225,376 @@ async fn a_standard_miner_is_not_taken_to_an_sv1_pool_that_forbids_version_rolli
         miner.setup().await.unwrap();
         let open = tokio::time::timeout(Duration::from_secs(5), miner.open_standard(RIG, 1));
         assert_eq!(matches!(open.await, Ok(Ok(_))), served, "{rolling:?}");
+    }
+}
+
+/// A job on the block `prev`, sent to `channel_id`, with a coinbase that takes
+/// an 8-byte extranonce.
+fn coinbase_job(channel_id: u32, job_id: u32) -> [Sv2Frame; 2] {
+    let [mut job, prev] = initial_job_frames(channel_id, job_id);
+    let mut job = parse_new_extended_job(&mut job).unwrap();
+    let (prefix, suffix) = legacy_cb_reserving(8);
+    job.coinbase_tx_prefix = prefix.try_into().unwrap();
+    job.coinbase_tx_suffix = suffix.try_into().unwrap();
+    let job = AnyMessageOwned::Mining(MiningOwned::NewExtendedMiningJob(job));
+    [wire::frame_from(job), prev]
+}
+
+#[tokio::test]
+async fn a_standard_channel_gets_its_own_job_out_of_its_groups() {
+    use stratum_core::channels_sv2::merkle_root::merkle_root_from_path;
+    // The pool sends jobs to the group only, as SRI's does.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool = ext_target(&listener.local_addr().unwrap().to_string(), "acct");
+    tokio::spawn(async move {
+        loop {
+            let (mut read, mut write) = accept_sv2_setup(&listener).await;
+            let open = loop {
+                match read_one(&mut read).await {
+                    Ok(mut f) => match parse_miner_open(&mut f) {
+                        Some(open) => break Some(open),
+                        None => continue,
+                    },
+                    Err(_) => break None,
+                }
+            };
+            let Some(open) = open else { continue };
+            let ok = OpenStandardMiningChannelSuccessOwned {
+                request_id: open.spec.request_id(),
+                channel_id: 20,
+                target: U256Owned::try_from(diff1_target()).unwrap(),
+                extranonce_prefix: B032Owned::try_from(vec![0xBB; 8]).unwrap(),
+                group_channel_id: 77,
+            };
+            let ok = AnyMessageOwned::Mining(MiningOwned::OpenStandardMiningChannelSuccess(ok));
+            write.write_frame(wire::frame_from(ok)).await.unwrap();
+            for f in coinbase_job(77, 5) {
+                write.write_frame(f).await.unwrap();
+            }
+            let close = close_channel_upstream(77).unwrap();
+            write.write_frame(close).await.unwrap();
+            tokio::spawn(async move {
+                // Held open: it is the close that ends it, not the pool.
+                let _write = write;
+                while read_one(&mut read).await.is_ok() {}
+            });
+        }
+    });
+    let ctx = sv2_ctx().await;
+    register_rig(&ctx.sellers, RIG, pool).await;
+    let addr = spawn_sv2_proxy(ctx).await;
+    let mut miner = MockMiner::connect(addr).await.unwrap();
+    miner.setup().await.unwrap();
+    let (cid, prefix) = miner.open_standard(RIG, 1).await.unwrap();
+    let (mut job, mut prev) = (None, None);
+    while job.is_none() || prev.is_none() {
+        let f = tokio::time::timeout(Duration::from_secs(3), read_one(&mut miner.read));
+        let mut f = f.await.expect("no job for the channel").unwrap();
+        job = job.or(parse_new_mining_job(&mut f));
+        prev = prev.or(parse_set_new_prev_hash(&mut f));
+    }
+    let (job, prev) = (job.unwrap(), prev.unwrap());
+    assert_eq!((job.channel_id, job.job_id), (cid, 5));
+    assert_eq!((prev.channel_id, prev.job_id), (cid, 5));
+    let (c1, c2) = legacy_cb_reserving(8);
+    let root = merkle_root_from_path(&c1, &c2, &prefix, &Vec::<Vec<u8>>::new()).unwrap();
+    assert_eq!(job.merkle_root, U256Owned::from(root));
+    // The pool closes the group, and with it the channel.
+    let closed = miner.read_until_cid(mining::MESSAGE_TYPE_CLOSE_CHANNEL);
+    let closed = tokio::time::timeout(Duration::from_secs(3), closed).await;
+    assert_eq!(closed.expect("not told").unwrap(), cid);
+    await_closed(&mut miner).await;
+}
+
+/// An SV2 pool that serves one connection only and closes the channel of each
+/// miner but the first `keeps` right after the open.
+async fn pool_that_closes_channels(keeps: u32) -> UpstreamTarget {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool = ext_target(&listener.local_addr().unwrap().to_string(), "acct");
+    tokio::spawn(async move {
+        let (mut read, mut write) = accept_sv2_setup(&listener).await;
+        drop(listener);
+        for cid in 1.. {
+            answer_open(&mut read, &mut write, cid).await;
+            if cid > keeps {
+                let close = close_channel_upstream(cid).unwrap();
+                write.write_frame(close).await.unwrap();
+            }
+        }
+    });
+    pool
+}
+
+#[tokio::test]
+async fn miners_whose_last_channel_the_pool_closes_are_dropped() {
+    let ctx = sv2_ctx().await;
+    register_rig(&ctx.sellers, RIG, pool_that_closes_channels(0).await).await;
+    let addr = spawn_sv2_proxy(ctx).await;
+    let mut miner = MockMiner::connect(addr).await.unwrap();
+    miner.setup().await.unwrap();
+    miner.open(RIG, 1).await.unwrap();
+    // Though the pool cannot be reached any more.
+    await_closed(&mut miner).await;
+}
+
+#[tokio::test]
+async fn a_miner_whose_channel_the_pool_closes_is_dropped_alone() {
+    let ctx = sv2_ctx().await;
+    register_rig(&ctx.sellers, RIG, pool_that_closes_channels(1).await).await;
+    let addr = spawn_sv2_proxy(ctx).await;
+    let mut miners = Vec::new();
+    for _ in 0..2 {
+        let mut miner = MockMiner::connect(addr).await.unwrap();
+        miner.setup().await.unwrap();
+        miner.open(RIG, 1).await.unwrap();
+        miners.push(miner);
+    }
+    await_closed(&mut miners[1]).await;
+    let first = async { while read_one(&mut miners[0].read).await.is_ok() {} };
+    let first = tokio::time::timeout(Duration::from_millis(500), first).await;
+    assert!(first.is_err(), "the other one stays");
+}
+
+#[tokio::test]
+async fn a_primary_that_closes_every_channel_loses_the_rental_to_the_fallback() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let good = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fallback = ext_target(&good.local_addr().unwrap().to_string(), "acctF");
+    tokio::spawn(crate::proto::relay::sv2_translate_tests::mock_sv2_pool(
+        good,
+        NoiseKeys::generate(),
+        vec![0xFB; 4],
+        99,
+        tx,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary = ext_target(&listener.local_addr().unwrap().to_string(), "acctP");
+    tokio::spawn(async move {
+        loop {
+            let (mut read, mut write) = accept_sv2_setup(&listener).await;
+            tokio::spawn(async move {
+                let open = answer_open(&mut read, &mut write, 7);
+                if tokio::time::timeout(Duration::from_secs(5), open)
+                    .await
+                    .is_ok()
+                {
+                    let close = close_channel_upstream(7).unwrap();
+                    let _ = write.write_frame(close).await;
+                    while read_one(&mut read).await.is_ok() {}
+                }
+            });
+        }
+    });
+    let ctx = sv2_ctx().await;
+    ctx.orders
+        .create(RIG.into(), primary, Some(fallback), 0, 1.0, 0.0)
+        .await
+        .unwrap();
+    let addr = spawn_sv2_proxy(ctx).await;
+    let mut miner = MockMiner::connect(addr).await.unwrap();
+    miner.setup().await.unwrap();
+    miner.open(RIG, 1).await.unwrap();
+    await_closed(&mut miner).await;
+    let mut miner = MockMiner::connect(addr).await.unwrap();
+    miner.setup().await.unwrap();
+    let (_, prefix) = miner.open(RIG, 1).await.unwrap();
+    assert_eq!(prefix, vec![0xFB; 4]);
+}
+
+#[tokio::test]
+async fn an_sv2_miner_that_closes_its_channel_on_an_sv1_pool_is_dropped() {
+    use crate::probe::tests::{sv1_pool, Sv1Pool};
+    let ctx = sv2_ctx().await;
+    register_rig(&ctx.sellers, RIG, sv1_pool(Sv1Pool::Silent).await).await;
+    let addr = spawn_sv2_proxy(ctx).await;
+    let mut miner = MockMiner::connect(addr).await.unwrap();
+    miner.setup().await.unwrap();
+    let (cid, _) = miner.open(RIG, 1).await.unwrap();
+    let close = close_channel_upstream(cid).unwrap();
+    miner.write.write_frame(close).await.unwrap();
+    await_closed(&mut miner).await;
+}
+
+type Sv1Lines = tokio::io::Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>;
+
+/// An SV1 miner logged in on an SV2 pool that sends `frames` for channel 7 after
+/// the open and reports the version of each share it gets.
+async fn sv1_miner_on(
+    frames: Vec<Sv2Frame>,
+) -> (
+    Sv1Lines,
+    tokio::net::tcp::OwnedWriteHalf,
+    mpsc::UnboundedReceiver<u32>,
+) {
+    let (versions, shares) = mpsc::unbounded_channel();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool = ext_target(&listener.local_addr().unwrap().to_string(), "acct");
+    tokio::spawn(async move {
+        loop {
+            let (mut read, mut write) = accept_sv2_setup(&listener).await;
+            answer_open(&mut read, &mut write, 7).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for f in frames.clone() {
+                write.write_frame(f).await.unwrap();
+            }
+            let versions = versions.clone();
+            tokio::spawn(async move {
+                // Held open, or the pool would hang up.
+                let _write = write;
+                while let Ok(mut f) = read_one(&mut read).await {
+                    let mt = wire::msg_type(&f);
+                    if let Ok(Mining::SubmitSharesExtended(m)) = Mining::try_from((mt, f.payload()))
+                    {
+                        let _ = versions.send(m.version);
+                    }
+                }
+            });
+        }
+    });
+    let bootstrap = crate::probe::tests::sv1_pool(crate::probe::tests::Sv1Pool::Silent).await;
+    let ctx = ProxyContext {
+        default_target: Some(bootstrap),
+        ..sv2_ctx().await
+    };
+    register_rig(&ctx.sellers, RIG, pool).await;
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = proxy.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (sock, peer) = proxy.accept().await.unwrap();
+        let _ = crate::proto::relay::handle_seller_miner(sock, peer.to_string(), ctx).await;
+    });
+    // An address of its own, for the reconnect hints.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.54:0".parse().unwrap()).unwrap();
+    let (r, mut w) = socket.connect(addr).await.unwrap().into_split();
+    let mut lines = BufReader::new(r).lines();
+    for (id, method, params) in [
+        (1, "mining.subscribe", json!([])),
+        (2, "mining.extranonce.subscribe", json!([])),
+        (3, "mining.authorize", json!([RIG, "x"])),
+    ] {
+        let req = json!({"id": id, "method": method, "params": params});
+        w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+        sv1_read_until(&mut lines, |v| v["id"] == json!(id)).await;
+    }
+    (lines, w, shares)
+}
+
+/// The first two jobs an SV1 miner gets from an SV2 pool that sends `frames`,
+/// or `None` when the proxy drops it.
+async fn sv1_jobs_from(frames: Vec<Sv2Frame>) -> Option<[Value; 2]> {
+    let (mut lines, _w, _shares) = sv1_miner_on(frames).await;
+    let mut jobs = Vec::new();
+    let read = async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["method"] == json!("mining.notify") {
+                jobs.push(v["params"].clone());
+            }
+            if jobs.len() == 2 {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("neither jobs nor the end");
+    jobs.try_into().ok()
+}
+
+#[tokio::test]
+async fn an_sv1_miner_gets_the_job_the_sv2_pool_activates() {
+    // Two jobs for the next block; the pool then activates the first.
+    let [first, prev] = coinbase_job(7, 1);
+    let [second, _] = coinbase_job(7, 2);
+    let [third, prev3] = coinbase_job(7, 3);
+    let again = vec![first.clone(), prev.clone(), prev.clone()];
+    let [a, b] = sv1_jobs_from(vec![first, second, prev, third, prev3])
+        .await
+        .expect("dropped");
+    assert_eq!((a[0].clone(), b[0].clone()), (json!("1"), json!("3")));
+    let [a, b] = sv1_jobs_from(again).await.expect("dropped");
+    assert_eq!((a[0].clone(), b[0].clone()), (json!("1"), json!("1")));
+}
+
+#[tokio::test]
+async fn an_sv1_miner_is_reconnected_when_its_sv2_channel_ends_or_changes() {
+    for end in [
+        close_channel_upstream(7).unwrap(),
+        set_extranonce_prefix(7, vec![0xCC; 8]).unwrap(),
+    ] {
+        let [job, prev] = coinbase_job(7, 1);
+        assert!(sv1_jobs_from(vec![job, prev, end]).await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn an_sv2_miner_is_reconnected_when_its_sv1_pool_changes_the_extranonce() {
+    use crate::probe::tests::{sv1_pool, Sv1Pool};
+    let line = r#"{"id":null,"method":"mining.set_extranonce","params":["cafebabe",4]}"#;
+    let ctx = sv2_ctx().await;
+    register_rig(&ctx.sellers, RIG, sv1_pool(Sv1Pool::Says(line)).await).await;
+    let addr = spawn_sv2_proxy(ctx).await;
+    let mut miner = MockMiner::connect(addr).await.unwrap();
+    miner.setup().await.unwrap();
+    miner.open(RIG, 1).await.unwrap();
+    await_closed(&mut miner).await;
+}
+
+#[tokio::test]
+async fn an_sv1_miners_share_keeps_the_version_of_a_job_that_forbids_rolling() {
+    let [mut job, prev] = coinbase_job(7, 1);
+    let mut job = parse_new_extended_job(&mut job).unwrap();
+    job.version = 0x2000_4000;
+    job.version_rolling_allowed = false;
+    let job = wire::frame_from(AnyMessageOwned::Mining(MiningOwned::NewExtendedMiningJob(
+        job,
+    )));
+    let (mut lines, mut w, mut shares) = sv1_miner_on(vec![job, prev]).await;
+    sv1_read_until(&mut lines, |v| v["method"] == json!("mining.notify")).await;
+    let share = json!({"id": 9, "method": "mining.submit", "params": [RIG, "1", "00000000", "65000000", "00000000", "00000000"]});
+    w.write_all(format!("{share}\n").as_bytes()).await.unwrap();
+    let version = tokio::time::timeout(Duration::from_secs(3), shares.recv()).await;
+    assert_eq!(version.expect("no share"), Some(0x2000_4000));
+}
+
+#[tokio::test]
+async fn a_rig_without_miners_is_not_reconnected_and_the_next_miner_gets_a_fresh_one() {
+    // The pool closes every connection that has no channel.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool = ext_target(&listener.local_addr().unwrap().to_string(), "acct");
+    let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = connects.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut read, mut write) = accept_sv2_setup(&listener).await;
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let open = answer_open(&mut read, &mut write, 7);
+                if tokio::time::timeout(Duration::from_millis(100), open)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                while let Ok(f) = read_one(&mut read).await {
+                    if wire::msg_type(&f) == mining::MESSAGE_TYPE_CLOSE_CHANNEL {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let ctx = sv2_ctx().await;
+    register_rig(&ctx.sellers, RIG, pool).await;
+    let addr = spawn_sv2_proxy(ctx).await;
+    for round in 1..=2 {
+        let mut miner = MockMiner::connect(addr).await.unwrap();
+        miner.setup().await.unwrap();
+        miner.open(RIG, 1).await.unwrap();
+        drop(miner);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let connects = connects.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(connects, round, "one connection per miner");
     }
 }

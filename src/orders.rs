@@ -589,6 +589,9 @@ pub struct OrderStore {
     /// Per-order time of the last validated share, see
     /// [`Order::last_share_ms`]. In memory only.
     last_share: Mutex<HashMap<String, i64>>,
+    /// Orders ended whose last work may not be booked yet, see
+    /// [`OrderStore::list_billed`].
+    closing: Mutex<HashSet<String>>,
 }
 
 impl OrderStore {
@@ -600,6 +603,7 @@ impl OrderStore {
             health: Mutex::new(HashMap::new()),
             failed_pools: Mutex::new(HashMap::new()),
             last_share: Mutex::new(HashMap::new()),
+            closing: Mutex::new(HashSet::new()),
         })
     }
 
@@ -779,6 +783,12 @@ impl OrderStore {
         let fb_user = fallback.map(|f| f.user.as_str());
         let fb_pass = fallback.map(|f| f.password.as_str());
         let fb_auth = fallback.and_then(|f| f.authority_pubkey.as_deref());
+        // Read first: once the pools are stored, nothing may fail any more, or
+        // the caller would not move the miners onto them.
+        self.flush().await;
+        let Some(order) = self.get(id).await? else {
+            return Ok(None);
+        };
         let updated = sqlx::query!(
             "UPDATE orders SET target_url = ?, target_user = ?, target_password = ?, \
              target_authority = ?, fallback_url = ?, fallback_user = ?, fallback_password = ?, \
@@ -799,7 +809,13 @@ impl OrderStore {
         if updated == 0 {
             return Ok(None);
         }
-        self.restart_pool_rules(id).await
+        let order = Order {
+            target: target.clone(),
+            fallback: fallback.cloned(),
+            ..order
+        };
+        self.start_rules_over(&order);
+        Ok(Some(order))
     }
 
     /// Start the pool rules over for an active order: they leave out what its
@@ -810,27 +826,31 @@ impl OrderStore {
             return Ok(None);
         };
         if order.status == OrderStatus::Active {
-            let mut h = self.health.lock().unwrap();
-            let before = h.remove(id).unwrap_or_default();
-            let fresh = PoolHealth {
-                accepted_before: order.accepted_shares,
-                // What the buyer owes does not go away with the pool. A new one
-                // that pays clears it.
-                books: before.books,
-                underpaying: before.underpaying,
-                pool: before.pool,
-                due: before.due,
-                fresh_start_used: before.fresh_start_used,
-                lately: before.lately,
-                lately_hard: before.lately_hard,
-                lately_ms: before.lately_ms,
-                out_of_reach: before.out_of_reach,
-                last_share: before.last_share,
-                ..PoolHealth::default()
-            };
-            h.insert(id.to_string(), fresh);
+            self.start_rules_over(&order);
         }
         Ok(Some(order))
+    }
+
+    fn start_rules_over(&self, order: &Order) {
+        let mut h = self.health.lock().unwrap();
+        let before = h.remove(&order.id).unwrap_or_default();
+        let fresh = PoolHealth {
+            accepted_before: order.accepted_shares,
+            // What the buyer owes does not go away with the pool. A new one
+            // that pays clears it.
+            books: before.books,
+            underpaying: before.underpaying,
+            pool: before.pool,
+            due: before.due,
+            fresh_start_used: before.fresh_start_used,
+            lately: before.lately,
+            lately_hard: before.lately_hard,
+            lately_ms: before.lately_ms,
+            out_of_reach: before.out_of_reach,
+            last_share: before.last_share,
+            ..PoolHealth::default()
+        };
+        h.insert(order.id.clone(), fresh);
     }
 
     /// Buffer measured delivered work + accepted shares for an order; written to
@@ -1012,6 +1032,48 @@ impl OrderStore {
         booked
     }
 
+    /// [`OrderStore::list`], as bills may be made of it. Until the shares its
+    /// pool accepted while its miners were being taken off are booked, an ended
+    /// order still reads as active: the marketplace settles on the first answer
+    /// that says otherwise.
+    pub async fn list_billed(&self) -> Result<Vec<Order>, sqlx::Error> {
+        // Before the read as well: one closed since would show its old cost.
+        let closing = self.closing.lock().unwrap().clone();
+        let orders = self.list().await?;
+        Ok(orders
+            .into_iter()
+            .map(|order| self.as_billed(order, &closing))
+            .collect())
+    }
+
+    /// [`OrderStore::get`], like [`OrderStore::list_billed`].
+    pub async fn get_billed(&self, id: &str) -> Result<Option<Order>, sqlx::Error> {
+        let closing = self.closing.lock().unwrap().clone();
+        let order = self.get(id).await?;
+        Ok(order.map(|order| self.as_billed(order, &closing)))
+    }
+
+    fn as_billed(&self, order: Order, closing: &HashSet<String>) -> Order {
+        if !closing.contains(&order.id) && !self.closing.lock().unwrap().contains(&order.id) {
+            return order;
+        }
+        Order {
+            status: OrderStatus::Active,
+            ended_ms: 0,
+            end_reason: None,
+            end_detail: None,
+            ..order
+        }
+    }
+
+    /// Book the buffered work, and with it close the orders that have ended. For
+    /// a tick after the one that ended them, when their miners are gone.
+    pub async fn close_booked(&self) {
+        if self.flush().await {
+            self.closing.lock().unwrap().clear();
+        }
+    }
+
     /// Cancel an active order; returns it (status updated) so the caller can
     /// revert, `None` when the order is not active. One that ended keeps its
     /// [`EndReason`] and end time.
@@ -1068,6 +1130,7 @@ impl OrderStore {
                 continue;
             };
             let reason_str = reason.as_str();
+            self.closing.lock().unwrap().insert(o.id.clone());
             let res = sqlx::query!(
                 "UPDATE orders SET status = 'ended', ended_ms = ?, end_reason = ?, end_detail = ? \
                  WHERE id = ? AND status = 'active'",
@@ -1078,15 +1141,18 @@ impl OrderStore {
             )
             .execute(&self.pool)
             .await;
-            match res {
-                // Cancelled since it was read above.
-                Ok(r) if r.rows_affected() == 0 => continue,
-                Ok(_) => {}
+            let ended = match res {
+                // None: cancelled since it was read above.
+                Ok(r) => r.rows_affected() > 0,
                 // Still active in the DB: the next tick tries again.
                 Err(e) => {
                     warn!(order = %o.id, error = %e, "ending the rental failed");
-                    continue;
+                    false
                 }
+            };
+            if !ended {
+                self.closing.lock().unwrap().remove(&o.id);
+                continue;
             }
             live.remove(&o.id);
             finished.push(Order {
@@ -1101,10 +1167,12 @@ impl OrderStore {
             .lock()
             .unwrap()
             .retain(|id, _| live.contains(id));
+        // One that still reads as active also still has its last share.
+        let closing = self.closing.lock().unwrap().clone();
         self.last_share
             .lock()
             .unwrap()
-            .retain(|id, _| live.contains(id));
+            .retain(|id, _| live.contains(id) || closing.contains(id));
         self.failed_pools
             .lock()
             .unwrap()
@@ -1118,11 +1186,13 @@ impl OrderStore {
 pub fn spawn_expiry(orders: Arc<OrderStore>, registry: Arc<Registry>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
+        // The miners of an ended order have a whole tick to be gone.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             // Persist buffered share accounting before checking budgets, so
             // funding_exhausted sees the just-delivered work.
-            orders.flush().await;
+            orders.close_booked().await;
             for o in orders.take_finished(now_ms()).await {
                 // The order is already marked ended, so a reconnect resolves
                 // back to the idle pool. Force it rather than a live re-point.
@@ -1776,6 +1846,21 @@ mod tests {
         }
         let ended = ended_at(&store, t).await;
         assert!(ended.concat().contains("less than half"), "{ended:?}");
+    }
+
+    #[tokio::test]
+    async fn an_order_closed_while_it_is_read_still_reads_as_active() {
+        let store = OrderStore::new(crate::db::test_pool().await);
+        let ending = store.create("w1".into(), target(), None, 1, 1.0, 0.0);
+        let id = ending.await.unwrap().id;
+        store.take_finished(now_ms()).await;
+        store.add_work(&id, 1_000.0, 1);
+        let closing = store.closing.lock().unwrap().clone();
+        let read = store.get(&id).await.unwrap().unwrap();
+        store.close_booked().await;
+        assert_eq!(store.as_billed(read, &closing).status, OrderStatus::Active);
+        let now = store.get_billed(&id).await.unwrap().unwrap();
+        assert_eq!((now.status, now.accepted_shares), (OrderStatus::Ended, 1));
     }
 
     #[tokio::test]

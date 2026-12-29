@@ -27,6 +27,8 @@ const FAILBACK_TICK: Duration = Duration::from_secs(60);
 const FAILBACK_PASSES: u32 = 3;
 /// The longest wait between two probes of a failing primary, in rounds.
 const MAX_WAIT_ROUNDS: u32 = 10;
+/// Rounds a rental must stay on its primary for the move there to have held.
+const HOLD_ROUNDS: u32 = 10;
 
 /// Background task: every [`FAILBACK_TICK`], one [`Failback::round`].
 pub fn spawn_failback(
@@ -65,13 +67,14 @@ struct Track {
     passes: u32,
     /// Probes failed in a row; a passed probe clears them.
     failures: u32,
-    /// Moves that did not hold; only a move that holds clears them, by
-    /// taking the rental off its fallback and so ending the track.
+    /// Moves that did not hold; one that holds ends the track.
     failed_moves: u32,
     /// Rounds left before the next probe.
     wait: u32,
-    /// The rental was moved back in the round before.
+    /// The rental was moved back, and has been seen on its primary in `held`
+    /// rounds since.
     moved: bool,
+    held: u32,
 }
 
 impl Track {
@@ -83,6 +86,7 @@ impl Track {
             failed_moves: 0,
             wait: 0,
             moved: false,
+            held: 0,
         }
     }
 
@@ -127,9 +131,9 @@ pub struct Failback {
 impl Failback {
     /// Probe the primary of every live rental with a session on its fallback,
     /// backing off while it fails, and move the rentals whose primary passed
-    /// [`FAILBACK_PASSES`] probes in a row. A rental still on its fallback in
-    /// the round after its move counts as a failure: its primary passes the
-    /// probe but does not take the rig.
+    /// [`FAILBACK_PASSES`] probes in a row. A rental back on its fallback before
+    /// it held its primary for [`HOLD_ROUNDS`] counts as a failure: its primary
+    /// passes the probe but does not keep the rig.
     pub async fn round(
         &mut self,
         orders: &OrderStore,
@@ -137,17 +141,21 @@ impl Failback {
         sv2_rigs: &Sv2RigRegistry,
         chain: Option<&Electrum>,
     ) -> Round {
-        let mut on_fallback = Vec::new();
-        let Ok(all) = orders.list_active().await else {
+        let Ok(mut live) = orders.list_active().await else {
             return Round::default();
         };
-        for order in all {
-            if order.is_live(now_ms()) && on_its_fallback(&order, registry).await {
-                on_fallback.push(order);
+        live.retain(|order| order.is_live(now_ms()));
+        self.tracks
+            .retain(|id, _| live.iter().any(|order| order.id == *id));
+        let mut on_fallback = Vec::new();
+        for order in live {
+            match pool_in_use(&order, registry).await {
+                Some(Pool::Fallback) => on_fallback.push(order),
+                Some(Pool::Primary) => self.on_primary(&order.id),
+                // Its miners are away, which says nothing about the primary.
+                None => {}
             }
         }
-        self.tracks
-            .retain(|id, _| on_fallback.iter().any(|o| o.id == *id));
 
         let mut round = Round::default();
         for order in on_fallback {
@@ -159,6 +167,7 @@ impl Failback {
                 *track = Track::new(order.target.clone());
             }
             if std::mem::take(&mut track.moved) {
+                track.held = 0;
                 track.fail_move();
                 continue;
             }
@@ -182,7 +191,7 @@ impl Failback {
                 o.is_live(now_ms()) && o.target == order.target && o.fallback == order.fallback
             });
             let still_on_fallback = match &current {
-                Some(o) => on_its_fallback(o, registry).await,
+                Some(o) => pool_in_use(o, registry).await == Some(Pool::Fallback),
                 None => false,
             };
             if !still_on_fallback {
@@ -199,20 +208,42 @@ impl Failback {
         }
         round
     }
-}
 
-/// Does a session of `order`'s rig mine the rental on its fallback pool?
-async fn on_its_fallback(order: &Order, registry: &Registry) -> bool {
-    let Some(fallback) = order.fallback.as_ref().filter(|f| **f != order.target) else {
-        return false;
-    };
-    for session in registry.get_all(&order.worker).await {
-        let (routing, pool) = session.upstream().await;
-        if routing.order_id() == Some(order.id.as_str()) && pool == *fallback {
-            return true;
+    /// The rental is on its primary. Its record goes, unless it was moved there
+    /// only just.
+    fn on_primary(&mut self, id: &str) {
+        let Some(track) = self.tracks.get_mut(id) else {
+            return;
+        };
+        track.held += 1;
+        if !track.moved || track.held >= HOLD_ROUNDS {
+            self.tracks.remove(id);
         }
     }
-    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pool {
+    Primary,
+    Fallback,
+}
+
+/// The pool `order`'s rig mines the rental on: the fallback as soon as one of
+/// its sessions does, `None` when none mines the rental at all.
+async fn pool_in_use(order: &Order, registry: &Registry) -> Option<Pool> {
+    let fallback = order.fallback.as_ref().filter(|f| **f != order.target);
+    let mut used = None;
+    for session in registry.get_all(&order.worker).await {
+        let (routing, pool) = session.upstream().await;
+        if routing.order_id() != Some(order.id.as_str()) {
+            continue;
+        }
+        if Some(&pool) == fallback {
+            return Some(Pool::Fallback);
+        }
+        used = Some(Pool::Primary);
+    }
+    used
 }
 
 #[cfg(test)]
@@ -249,5 +280,19 @@ mod tests {
             })
             .collect();
         assert_eq!(waits, vec![0, 1, 3, 7, 9]);
+    }
+
+    #[test]
+    fn a_move_counts_as_held_only_after_some_rounds_on_the_primary() {
+        let mut failback = Failback::default();
+        let mut track = Track::new(UpstreamTarget::default());
+        track.moved = true;
+        failback.tracks.insert("o".into(), track);
+        for _ in 1..HOLD_ROUNDS {
+            failback.on_primary("o");
+            assert!(failback.tracks.contains_key("o"));
+        }
+        failback.on_primary("o");
+        assert!(failback.tracks.is_empty());
     }
 }

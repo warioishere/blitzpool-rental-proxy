@@ -143,20 +143,15 @@ impl Delivery {
     }
 
     /// Book what a pool acknowledged: here, and on the order `routing` names.
-    /// With `by_gate` false no share of the channel is ever measured, so the
-    /// accepted work feeds the hashrate instead.
+    /// The hashrate comes from the shares the gate proves alone: on a seller's
+    /// own pool nobody else would notice what the pool makes up.
     pub fn book(
         &mut self,
         acked: Acked,
-        by_gate: bool,
         routing: &Routing,
-        upstream_alive: bool,
         worker: &str,
         orders: &crate::orders::OrderStore,
     ) {
-        if !by_gate {
-            self.measured(acked.work, live_rental(routing, upstream_alive), orders);
-        }
         if self.accepted(acked.work, acked.shares, worker) {
             if let Some(order_id) = routing.order_id() {
                 orders.add_work(order_id, acked.work, acked.shares);
@@ -410,6 +405,19 @@ impl HashrateWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn what_a_pool_accepts_is_no_hashrate() {
+        let orders = crate::orders::OrderStore::new(crate::db::test_pool().await);
+        let mut d = Delivery::new();
+        let worth = Worth {
+            billed: 1e15,
+            proven: false,
+        };
+        d.book(Acked::new(vec![worth], 1), &Routing::Idle, "w", &orders);
+        assert_eq!(d.accepted_shares, 1);
+        assert_eq!(d.hashrate.hashes_per_second(), 0.0);
+    }
 
     #[test]
     fn hashrate_divides_by_elapsed_span_not_full_window() {

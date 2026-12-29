@@ -112,7 +112,7 @@ pub(super) fn open_success_downstream(
             channel_id: down_channel_id,
             target,
             extranonce_prefix: prefix,
-            group_channel_id: info.group_channel_id,
+            group_channel_id: down_group_id,
         })
     };
     Ok(wire::frame_from(AnyMessageOwned::Mining(msg)))

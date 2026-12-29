@@ -114,9 +114,9 @@ impl Verdict {
 enum Tracker {
     Extended(Box<ExtendedChannel>),
     Standard(Box<StandardChannel>),
-    /// No client channel: `ExtendedChannel::new` refuses an extranonce prefix
-    /// plus rollable size above 32 bytes, which an upstream can assign. Every
-    /// share is forwarded unmeasured.
+    /// No client channel: it refuses an extranonce prefix plus rollable size
+    /// above 32 bytes, which an upstream can assign, or the pool sent more jobs
+    /// it refuses than the gate remembers. Every share is forwarded unmeasured.
     Untracked,
 }
 
@@ -170,9 +170,9 @@ pub struct ShareGate {
     device_max: Target,
     /// Targets per job, oldest first, at most [`JOB_TARGETS`].
     jobs: VecDeque<JobTargets>,
-    /// The last jobs the client channel would not take, though they went to the
-    /// miner. Nothing found on them can be proven.
-    refused: VecDeque<u32>,
+    /// The jobs for this block the client channel would not take, though they
+    /// went to the miner. Nothing found on them can be proven.
+    refused: Vec<u32>,
     vardiff: VardiffState,
     /// Hashrate estimate (H/s) that sizes the miner target.
     estimate: f32,
@@ -295,7 +295,7 @@ impl ShareGate {
             downstream: upstream,
             device_max: target_from_le(device_max),
             jobs: VecDeque::new(),
-            refused: VecDeque::new(),
+            refused: Vec::new(),
             vardiff: VardiffState::new().expect("the system clock is past the epoch"),
             estimate: 0.0,
             seed: Seed::Pool,
@@ -326,8 +326,7 @@ impl ShareGate {
     }
 
     /// Whether the gate can judge shares at all. When it cannot, every share
-    /// goes to the pool unmeasured, and the session measures the pool's
-    /// accepted work instead.
+    /// goes to the pool unmeasured.
     pub fn is_tracking(&self) -> bool {
         !matches!(self.tracker, Tracker::Untracked)
     }
@@ -483,7 +482,9 @@ impl ShareGate {
             Tracker::Untracked => Ok(()),
         };
         if let Err(e) = res {
+            // The miner takes it, and hashes what the gate cannot rebuild.
             debug!(error = %e, "share gate: extranonce prefix not taken");
+            self.tracker = Tracker::Untracked;
         }
     }
 
@@ -504,9 +505,11 @@ impl ShareGate {
 
     fn refuse(&mut self, job_id: u32) {
         if self.refused.len() >= JOB_TARGETS {
-            self.refused.pop_front();
+            // Forgetting one would hide it. Next to no pool gets here.
+            self.tracker = Tracker::Untracked;
+            return;
         }
-        self.refused.push_back(job_id);
+        self.refused.push(job_id);
     }
 
     /// Whether a share on `job_id` can be proven, as far as the pool is
@@ -561,6 +564,9 @@ impl ShareGate {
         if let Err(e) = res {
             debug!(error = %e, "share gate: prev-hash not tracked");
             self.refuse(job_id);
+        } else {
+            // Those before it are over.
+            self.refused.clear();
         }
     }
 
@@ -740,7 +746,7 @@ impl Sv1Gate {
 
     /// See [`ShareGate::follows`]; `job_id` is the pool's.
     pub fn follows(&self, job_id: &str) -> bool {
-        self.is_tracking()
+        self.gate.is_tracking()
             && self
                 .job_ids
                 .get(job_id)
@@ -757,12 +763,6 @@ impl Sv1Gate {
         // Tracked ids start at 1, so 0 is a job the gate does not know.
         let id = self.job_ids.get(job_id).copied().unwrap_or(0);
         self.gate.billed(id)
-    }
-
-    /// Whether the gate can judge the miner's shares; see
-    /// [`ShareGate::is_tracking`].
-    pub fn is_tracking(&self) -> bool {
-        self.gate.is_tracking()
     }
 
     /// This gate for a new upstream: fresh job state, same device estimate.
