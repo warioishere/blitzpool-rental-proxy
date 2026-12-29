@@ -16,9 +16,7 @@ use sqlx::SqlitePool;
 pub async fn connect(url: &str) -> anyhow::Result<SqlitePool> {
     let memory = url.contains(":memory:");
 
-    let mut opts = SqliteConnectOptions::from_str(url)?
-        .create_if_missing(true)
-        .foreign_keys(true);
+    let mut opts = SqliteConnectOptions::from_str(url)?.create_if_missing(true);
     if !memory {
         // WAL is meaningless for an in-memory DB; only set it for files.
         opts = opts.journal_mode(SqliteJournalMode::Wal);

@@ -39,7 +39,7 @@ use crate::probe::{probe_pools, PoolRefusal};
 use crate::proto::sv2::keys::parse_authority;
 use crate::proto::sv2::relay::Sv2RigRegistry;
 use crate::registry::Registry;
-use crate::session::UpstreamTarget;
+use crate::session::{Routing, UpstreamTarget};
 use crate::store::{Rig, SellerStore};
 
 #[derive(Clone)]
@@ -357,13 +357,6 @@ struct SellerReq {
     advertised_ths: f64,
     #[serde(default)]
     price_per_th_day: f64,
-    #[serde(default)]
-    price_min_per_th_day: f64,
-    #[serde(default)]
-    price_max_per_th_day: f64,
-    /// Seller payout address (e.g. BTC) for rental earnings.
-    #[serde(default)]
-    payout_address: Option<String>,
     /// Whether the rig is listed for rent (default true). The rig still
     /// idle-mines when false; it just can't be rented.
     #[serde(default = "default_true")]
@@ -393,9 +386,6 @@ async fn set_seller(
         default_pool: target.clone(),
         advertised_ths: req.advertised_ths,
         price_per_th_day: req.price_per_th_day,
-        price_min_per_th_day: req.price_min_per_th_day,
-        price_max_per_th_day: req.price_max_per_th_day,
-        payout_address: req.payout_address,
         rentable: req.rentable,
         max_rental_secs: req.max_rental_secs.max(0),
     };
@@ -405,7 +395,7 @@ async fn set_seller(
     // (not a live re-point): the store is already updated above, so the miner
     // re-handshakes onto the new pool with a clean extranonce/difficulty.
     for sess in s.registry.get_all(&worker).await {
-        if sess.status().await.routing == "idle" {
+        if matches!(sess.upstream().await.0, Routing::Idle) {
             sess.force_reconnect();
         }
     }
@@ -594,7 +584,7 @@ async fn probe(
 
 /// Create a rental order for a delivering rig: probes the buyer's pools,
 /// records the order and reconnects the rig's miners onto the buyer's pool.
-/// `reconnected` counts the miners dropped.
+/// `reconnected` counts the sessions dropped; miners sharing an SV2 rig are one.
 async fn create_order(
     State(s): State<AppState>,
     Json(req): Json<OrderReq>,

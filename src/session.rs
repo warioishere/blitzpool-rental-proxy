@@ -46,18 +46,16 @@ pub fn normalize_pool_url(raw: &str) -> anyhow::Result<String> {
 }
 
 /// An upstream the proxy connects to as a client (a pool).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct UpstreamTarget {
     /// `host:port`.
     pub url: String,
     /// Worker / account name presented to the upstream.
     pub user: String,
-    #[serde(default)]
     pub password: String,
     /// SV2 only: the pool's Noise authority public key (base58). When set, the
     /// proxy verifies it during the upstream handshake; when `None`, the link is
     /// encrypted but unauthenticated. Ignored by the SV1 adapter.
-    #[serde(default)]
     pub authority_pubkey: Option<String>,
 }
 

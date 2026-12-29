@@ -27,10 +27,7 @@ use anyhow::{anyhow, Result};
 use primitive_types::U256 as BigU256;
 use stratum_core::binary_sv2::{Seq0255Owned, Sv2OptionOwned, U256Owned};
 use stratum_core::channels_sv2::merkle_root::merkle_root_from_path;
-use stratum_core::mining_sv2::{
-    NewExtendedMiningJobOwned, NewMiningJobOwned, SetNewPrevHashOwned, SubmitSharesExtended,
-    SubmitSharesStandard,
-};
+use stratum_core::mining_sv2::{NewExtendedMiningJobOwned, NewMiningJobOwned, SetNewPrevHashOwned};
 use stratum_core::stratum_translation::sv2_to_sv1;
 use stratum_core::sv1_api::{
     json_rpc,
@@ -295,53 +292,37 @@ pub fn standard_job(
     })
 }
 
-/// Convert an SV2 `SubmitSharesStandard` into an SV1 `mining.submit`. The
-/// `extranonce2` is the one the proxy chose when it built that job's coinbase
-/// (a Standard submit carries no extranonce — the miner never saw it).
-pub fn sv2_standard_submit_to_sv1(
-    submit: &SubmitSharesStandard,
+/// An SV2 share, from either type of channel, as an SV1 pool wants it.
+pub struct Sv2Share {
+    /// Rolled by the miner, or on a Standard channel the one its job was built
+    /// with.
+    pub extranonce2: Vec<u8>,
+    pub ntime: u32,
+    pub nonce: u32,
+    /// The whole block version.
+    pub version: u32,
+}
+
+/// Convert an SV2 share into an SV1 `mining.submit` (combo 4: SV2 miner → SV1
+/// buyer pool). `job_id` is the SV1 job string the share's job maps back to.
+/// `version_rolling_mask`, when the pool negotiated version rolling, extracts the
+/// rolled `version_bits`.
+pub fn sv2_submit_to_sv1(
+    share: Sv2Share,
     user_name: String,
     job_id: String,
-    extranonce2: Vec<u8>,
     id: u64,
     version_rolling_mask: Option<u32>,
 ) -> Result<client_to_server::Submit> {
     let extra_nonce2 =
-        Extranonce::try_from(extranonce2).map_err(|e| anyhow!("extranonce: {e:?}"))?;
+        Extranonce::try_from(share.extranonce2).map_err(|e| anyhow!("extranonce: {e:?}"))?;
     Ok(client_to_server::Submit {
         user_name,
         job_id,
         extra_nonce2,
-        time: HexU32Be(submit.ntime),
-        nonce: HexU32Be(submit.nonce),
-        version_bits: version_rolling_mask.map(|mask| HexU32Be(submit.version & mask)),
-        id,
-    })
-}
-
-/// Convert an SV2 `SubmitSharesExtended` into an SV1 `mining.submit`.
-///
-/// The SV2 `extranonce` is the miner-rolled part only (the prefix is fixed at
-/// channel open), which is exactly the SV1 `extranonce2`. When the upstream pool
-/// negotiated version rolling, `version_rolling_mask` is set and the SV1
-/// `version_bits` carry the rolled bits (`version & mask`); otherwise no version
-/// rolling is in play and `version_bits` is omitted.
-pub fn sv2_submit_to_sv1(
-    submit: &SubmitSharesExtended<'_>,
-    user_name: String,
-    job_id: String,
-    id: u64,
-    version_rolling_mask: Option<u32>,
-) -> Result<client_to_server::Submit> {
-    let extra_nonce2 = Extranonce::try_from(submit.extranonce.as_bytes().to_vec())
-        .map_err(|e| anyhow!("extranonce: {e:?}"))?;
-    Ok(client_to_server::Submit {
-        user_name,
-        job_id,
-        extra_nonce2,
-        time: HexU32Be(submit.ntime),
-        nonce: HexU32Be(submit.nonce),
-        version_bits: version_rolling_mask.map(|mask| HexU32Be(submit.version & mask)),
+        time: HexU32Be(share.ntime),
+        nonce: HexU32Be(share.nonce),
+        version_bits: version_rolling_mask.map(|mask| HexU32Be(share.version & mask)),
         id,
     })
 }
@@ -577,17 +558,14 @@ mod tests {
 
     #[test]
     fn sv2_submit_translates_to_sv1_submit() {
-        let submit = SubmitSharesExtended {
-            channel_id: 5,
-            sequence_number: 42,
-            job_id: 9,
+        let submit = Sv2Share {
             nonce: 0xdead_beef,
             ntime: 0x6500_0001,
             version: 0x2123_4000,
-            extranonce: (&[0u8; 32][..4]).try_into().unwrap(),
+            extranonce2: vec![0u8; 4],
         };
         let s = sv2_submit_to_sv1(
-            &submit,
+            submit,
             "bc1qX.rig".into(),
             "job7".into(),
             11,
@@ -607,7 +585,13 @@ mod tests {
         assert_eq!(s.extra_nonce2.0.as_bytes().len(), 4);
 
         // No mask negotiated → no version_bits.
-        let s2 = sv2_submit_to_sv1(&submit, "w".into(), "j".into(), 1, None).unwrap();
+        let submit = Sv2Share {
+            extranonce2: vec![0u8; 4],
+            ntime: 0x6500_0001,
+            nonce: 0,
+            version: 0x2123_4000,
+        };
+        let s2 = sv2_submit_to_sv1(submit, "w".into(), "j".into(), 1, None).unwrap();
         assert!(s2.version_bits.is_none());
     }
 
@@ -709,17 +693,14 @@ mod tests {
 
     #[test]
     fn submit_line_is_a_valid_mining_submit() {
-        let submit = SubmitSharesExtended {
-            channel_id: 1,
-            sequence_number: 0,
-            job_id: 3,
+        let submit = Sv2Share {
             nonce: 0x1234_5678,
             ntime: 0x6500_0000,
             version: 0x2000_0000,
-            extranonce: (&[1u8, 2, 3, 4]).try_into().unwrap(),
+            extranonce2: vec![1, 2, 3, 4],
         };
         let s = sv2_submit_to_sv1(
-            &submit,
+            submit,
             "acct.rig".into(),
             "9".into(),
             5,
@@ -790,38 +771,5 @@ mod tests {
             }
         }
         assert!(found, "the standard-channel header must be mineable");
-    }
-
-    #[test]
-    fn standard_submit_translates_to_sv1_submit() {
-        let submit = SubmitSharesStandard {
-            channel_id: 2,
-            sequence_number: 7,
-            job_id: 3,
-            nonce: 0xabcd_1234,
-            ntime: 0x6500_0002,
-            version: 0x2000_2000,
-        };
-        let s = sv2_standard_submit_to_sv1(
-            &submit,
-            "w.rig".into(),
-            "jid".into(),
-            vec![9, 8, 7, 6],
-            4,
-            Some(VERSION_ROLLING_MASK),
-        )
-        .unwrap();
-        assert_eq!(s.job_id, "jid");
-        assert_eq!(s.nonce.0, 0xabcd_1234);
-        assert_eq!(s.time.0, 0x6500_0002);
-        assert_eq!(
-            s.extra_nonce2.0.as_bytes(),
-            &[9, 8, 7, 6],
-            "extranonce2 is the proxy-chosen one"
-        );
-        assert_eq!(
-            s.version_bits.unwrap().0,
-            0x2000_2000 & VERSION_ROLLING_MASK
-        );
     }
 }

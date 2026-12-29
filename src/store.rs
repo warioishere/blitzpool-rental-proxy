@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::SqlitePool;
 
 use tracing::warn;
@@ -21,37 +21,21 @@ use crate::session::UpstreamTarget;
 /// A seller's registered rig: where it mines while idle, plus the listing the
 /// marketplace shows (capacity + price). Billing combines `price_per_th_day`
 /// with the proxy's measured delivered work.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Rig {
     /// Pool the rig mines on while idle (not rented).
     pub default_pool: UpstreamTarget,
     /// Advertised nominal hashrate in TH/s (what the seller claims, e.g. 220).
-    #[serde(default)]
     pub advertised_ths: f64,
     /// Listed price per TH/s per day (the chosen price).
-    #[serde(default)]
     pub price_per_th_day: f64,
-    /// Acceptable price range per TH/s per day (for negotiation / auto-accept).
-    #[serde(default)]
-    pub price_min_per_th_day: f64,
-    #[serde(default)]
-    pub price_max_per_th_day: f64,
-    /// Seller's payout address (e.g. BTC/LN) for rental earnings.
-    #[serde(default)]
-    pub payout_address: Option<String>,
     /// Whether the rig is currently listed for rent. A registered rig always
     /// idle-mines on its own pool; this only gates marketplace listing + new
-    /// rentals. Defaults to true (a freshly registered rig is rentable).
-    #[serde(default = "default_true")]
+    /// rentals.
     pub rentable: bool,
     /// Optional cap on a single rental's duration, in seconds. `0` = no cap
     /// (open-ended rentals allowed). Enforced at order creation.
-    #[serde(default)]
     pub max_rental_secs: i64,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 pub struct SellerStore {
@@ -71,7 +55,7 @@ impl SellerStore {
         let row = sqlx::query_as!(
             RigRow,
             "SELECT worker, pool_url, pool_user, pool_password, pool_authority, advertised_ths, \
-             price_per_th_day, price_min_per_th_day, price_max_per_th_day, payout_address, rentable, \
+             price_per_th_day, rentable, \
              max_rental_secs \
              FROM rigs WHERE worker = ?",
             worker
@@ -91,15 +75,13 @@ impl SellerStore {
         let rentable = rig.rentable as i64;
         sqlx::query!(
             "INSERT INTO rigs (worker, pool_url, pool_user, pool_password, pool_authority, \
-             advertised_ths, price_per_th_day, price_min_per_th_day, price_max_per_th_day, payout_address, rentable, \
+             advertised_ths, price_per_th_day, rentable, \
              max_rental_secs) \
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?) \
+             VALUES (?,?,?,?,?,?,?,?,?) \
              ON CONFLICT(worker) DO UPDATE SET \
                pool_url=excluded.pool_url, pool_user=excluded.pool_user, \
                pool_password=excluded.pool_password, pool_authority=excluded.pool_authority, \
                advertised_ths=excluded.advertised_ths, price_per_th_day=excluded.price_per_th_day, \
-               price_min_per_th_day=excluded.price_min_per_th_day, \
-               price_max_per_th_day=excluded.price_max_per_th_day, payout_address=excluded.payout_address, \
                rentable=excluded.rentable, max_rental_secs=excluded.max_rental_secs",
             worker,
             rig.default_pool.url,
@@ -108,9 +90,6 @@ impl SellerStore {
             rig.default_pool.authority_pubkey,
             rig.advertised_ths,
             rig.price_per_th_day,
-            rig.price_min_per_th_day,
-            rig.price_max_per_th_day,
-            rig.payout_address,
             rentable,
             rig.max_rental_secs,
         )
@@ -143,7 +122,7 @@ impl SellerStore {
         let rows = sqlx::query_as!(
             RigRow,
             "SELECT worker, pool_url, pool_user, pool_password, pool_authority, advertised_ths, \
-             price_per_th_day, price_min_per_th_day, price_max_per_th_day, payout_address, rentable, \
+             price_per_th_day, rentable, \
              max_rental_secs FROM rigs"
         )
         .fetch_all(&self.pool)
@@ -160,7 +139,7 @@ impl SellerStore {
         let rows = sqlx::query_as!(
             RigRow,
             "SELECT worker, pool_url, pool_user, pool_password, pool_authority, advertised_ths, \
-             price_per_th_day, price_min_per_th_day, price_max_per_th_day, payout_address, rentable, \
+             price_per_th_day, rentable, \
              max_rental_secs \
              FROM rigs WHERE worker = ? OR worker LIKE ?",
             address,
@@ -182,9 +161,6 @@ struct RigRow {
     pool_authority: Option<String>,
     advertised_ths: f64,
     price_per_th_day: f64,
-    price_min_per_th_day: f64,
-    price_max_per_th_day: f64,
-    payout_address: Option<String>,
     rentable: i64,
     max_rental_secs: i64,
 }
@@ -202,9 +178,6 @@ impl RigRow {
                 },
                 advertised_ths: self.advertised_ths,
                 price_per_th_day: self.price_per_th_day,
-                price_min_per_th_day: self.price_min_per_th_day,
-                price_max_per_th_day: self.price_max_per_th_day,
-                payout_address: self.payout_address,
                 rentable: self.rentable != 0,
                 max_rental_secs: self.max_rental_secs,
             },
@@ -226,9 +199,6 @@ mod tests {
             },
             advertised_ths: 220.0,
             price_per_th_day: 0.05,
-            price_min_per_th_day: 0.04,
-            price_max_per_th_day: 0.06,
-            payout_address: Some("bc1qPAYOUT".into()),
             rentable: true,
             max_rental_secs: 0,
         }

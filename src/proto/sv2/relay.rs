@@ -42,6 +42,7 @@ use stratum_core::bitcoin::hashes::hex::FromHex;
 use crate::proto::lines::Lines;
 use crate::proto::sv1::{self, RpcMessage, VersionRolling};
 use crate::proto::translate;
+use crate::proto::translate::Sv2Share;
 
 use stratum_apps::network_helpers::noise_stream::{NoiseTcpReadHalf, NoiseTcpWriteHalf};
 use stratum_apps::network_helpers::{accept_noise_connection, connect_with_noise};
@@ -1794,34 +1795,21 @@ struct Sv1UpState {
 }
 
 impl Sv1UpState {
-    /// The miner's share as the pool's `mining.submit`; the extranonce2 is the
-    /// miner's.
-    fn extended_submit(
+    /// The share `seq` on `job_id` as the pool's `mining.submit`. The session
+    /// numbers the shares, so that is the request id too.
+    fn submit(
         &self,
-        share: &mining::SubmitSharesExtended<'_>,
+        seq: u32,
+        job_id: u32,
+        mut share: Sv2Share,
     ) -> anyhow::Result<client_to_server::Submit> {
-        let job = self.job(share.job_id)?;
-        // The session numbers the shares, so that is the request id too.
-        let id = share.sequence_number.into();
+        let job = self.job(job_id)?;
+        if let Some(chosen) = job.extranonce2 {
+            share.extranonce2 = chosen;
+        }
         let mask = self.rolled(share.version, job.version)?;
         let user = self.user_name.clone();
-        translate::sv2_submit_to_sv1(share, user, job.sv1_job_id, id, mask)
-    }
-
-    /// As [`Self::extended_submit`]; the extranonce2 is the one the proxy chose
-    /// when it built the job.
-    fn standard_submit(
-        &self,
-        share: &mining::SubmitSharesStandard,
-    ) -> anyhow::Result<client_to_server::Submit> {
-        let job = self.job(share.job_id)?;
-        let extranonce2 = job
-            .extranonce2
-            .ok_or_else(|| anyhow!("job {} has no extranonce2", share.job_id))?;
-        let id = share.sequence_number.into();
-        let mask = self.rolled(share.version, job.version)?;
-        let user = self.user_name.clone();
-        translate::sv2_standard_submit_to_sv1(share, user, job.sv1_job_id, extranonce2, id, mask)
+        translate::sv2_submit_to_sv1(share, user, job.sv1_job_id, seq.into(), mask)
     }
 
     /// The mask to send the version bits of a share with, `None` to leave them
@@ -1902,11 +1890,29 @@ fn spawn_sv1_translate_writer(
             let (seq, submit) = {
                 let s = state.lock().await;
                 match Mining::try_from((mt, f.payload())) {
-                    Ok(Mining::SubmitSharesExtended(share)) => {
-                        (share.sequence_number, s.extended_submit(&share))
+                    Ok(Mining::SubmitSharesExtended(m)) => {
+                        let share = Sv2Share {
+                            extranonce2: m.extranonce.as_bytes().to_vec(),
+                            ntime: m.ntime,
+                            nonce: m.nonce,
+                            version: m.version,
+                        };
+                        (
+                            m.sequence_number,
+                            s.submit(m.sequence_number, m.job_id, share),
+                        )
                     }
-                    Ok(Mining::SubmitSharesStandard(share)) => {
-                        (share.sequence_number, s.standard_submit(&share))
+                    Ok(Mining::SubmitSharesStandard(m)) => {
+                        let share = Sv2Share {
+                            extranonce2: Vec::new(),
+                            ntime: m.ntime,
+                            nonce: m.nonce,
+                            version: m.version,
+                        };
+                        (
+                            m.sequence_number,
+                            s.submit(m.sequence_number, m.job_id, share),
+                        )
                     }
                     _ => continue, // only shares cross to the SV1 pool
                 }

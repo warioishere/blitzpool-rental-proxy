@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::SqlitePool;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -37,7 +37,7 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderStatus {
     Active,
@@ -48,16 +48,16 @@ pub enum OrderStatus {
 impl OrderStatus {
     fn from_db(s: &str) -> OrderStatus {
         match s {
-            "ended" => OrderStatus::Ended,
+            "active" => OrderStatus::Active,
             "cancelled" => OrderStatus::Cancelled,
-            _ => OrderStatus::Active,
+            _ => OrderStatus::Ended,
         }
     }
 }
 
 /// Why an order left `active`. Serialized kebab-case, the same string the DB
 /// stores, so the marketplace can map it to its own wording.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EndReason {
     /// The rental reached its `until_ms`.
@@ -121,9 +121,9 @@ pub const ANSWER_WINDOW: usize = 200;
 /// one that answers nothing may be taking the work for free.
 pub const PATIENCE_MS: i64 = 30 * 60 * 1000;
 /// The longest an order's miners may need together, on average, for one share
-/// the pool accepts. A pool beyond that pays them by luck at best, while a block
-/// they find still reaches it.
-const REACHABLE_MS: f64 = 12.0 * 3600.0 * 1000.0;
+/// the pool accepts, while a block they find still reaches it. The other rules
+/// judge by dozens of shares, so a slower pool could go unpaid for days.
+const REACHABLE_MS: f64 = 2.0 * 3600.0 * 1000.0;
 /// How far back the hashrate looks that [`REACHABLE_MS`] is judged by.
 const HASHRATE_MS: f64 = 30.0 * 60.0 * 1000.0;
 /// The longest a pool may take to fill a batch before it acknowledges it.
@@ -334,7 +334,7 @@ impl PoolHealth {
             ));
         }
         if self.out_of_reach >= PATIENCE_MS {
-            let detail = "the pool's difficulty is out of reach: more than 12 hours for a share";
+            let detail = "the pool's difficulty is out of reach: more than 2 hours for a share";
             return Some(detail.to_string());
         }
         let silent = self.unanswered >= ANSWER_WINDOW as u64 && self.sending.ms >= PATIENCE_MS;
@@ -348,7 +348,7 @@ impl PoolHealth {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Order {
     pub id: String,
     pub worker: String,
@@ -356,7 +356,6 @@ pub struct Order {
     /// Optional fallback pool: while `target` cannot be reached or is of no use
     /// (see [`OrderStore::connect`]), the rented hashrate goes here instead. Either protocol; the proxy translates when it differs from the
     /// rig's.
-    #[serde(default)]
     pub fallback: Option<UpstreamTarget>,
     pub created_ms: i64,
     /// Auto-revert deadline (epoch ms). `0` = open-ended (no auto-revert).
@@ -365,43 +364,33 @@ pub struct Order {
     /// When the order left `active` (ended or cancelled), epoch ms. `0` while
     /// still active, or unknown for rows that ended before the `ended_ms`
     /// migration.
-    #[serde(default)]
     pub ended_ms: i64,
     /// Why the order ended; `None` while active, or for rows that ended before
     /// the `end_reason` migration.
-    #[serde(default)]
     pub end_reason: Option<EndReason>,
     /// Detail for `end_reason`, e.g. the pool's reject reason.
-    #[serde(default)]
     pub end_detail: Option<String>,
     /// Delivered work measured by the proxy over this rental, in diff-1 share
     /// units (Σ of accepted-share difficulty). Hashes = `delivered_work * 2^32`;
     /// average delivered hashrate = `delivered_work * 2^32 / elapsed_seconds`.
     /// This is the billing basis (pro-rata on actual delivery).
-    #[serde(default)]
     pub delivered_work: f64,
     /// Count of accepted shares credited to this rental.
-    #[serde(default)]
     pub accepted_shares: u64,
     /// Count of shares the miner submitted during this rental. Together with
     /// `accepted_shares` gives the accept-ratio (a fraud/health signal).
-    #[serde(default)]
     pub submitted_shares: u64,
     /// When the proxy last measured a share this rental's miner found while
     /// routed to it with its pool connection up (epoch ms): validated against
-    /// the miner's target, whether it met the pool's or not, or, for a channel
-    /// the proxy cannot validate, accepted by the pool. `None` until the first
-    /// one since the proxy started. A liveness signal for rentals whose pool
+    /// the miner's target, whether it met the pool's or not. `None` until the
+    /// first one since the proxy started. A liveness signal for rentals whose pool
     /// accepts shares rarely; not billed, not stored.
-    #[serde(default)]
     pub last_share_ms: Option<i64>,
     /// Agreed price per TH/day (same currency unit as `budget`, e.g. sats).
-    #[serde(default)]
     pub price_per_th_day: f64,
     /// Prepaid amount allocated to this rental (same unit as price). `0` = no
     /// limit (open-ended). When the measured cost reaches it, the proxy stops
     /// routing (pay-as-you-hash; no refunds — the credit is consumed).
-    #[serde(default)]
     pub budget: f64,
 }
 
@@ -1913,14 +1902,20 @@ mod tests {
     async fn what_is_within_reach_depends_on_all_miners_together() {
         let store = OrderStore::new(crate::db::test_pool().await);
         let t = now_ms();
-        // Each of a hundred miners needs days for a share, together an hour.
-        let many = order(&store, "w1").await;
-        mine(&store, &many, (t, 300), 0, |h, now| {
-            for _ in 0..100 {
-                h.proven(1_000.0, 6_000_000.0, now);
-            }
-        });
-        assert!(ended_at(&store, t).await.is_empty());
+        // Each of a hundred miners needs days for a share.
+        for (worker, together_minutes, ends) in [("w0", 100.0, false), ("w1", 140.0, true)] {
+            let many = order(&store, worker).await;
+            mine(&store, &many, (t, 200), 0, |h, now| {
+                for _ in 0..100 {
+                    h.proven(1_000.0, together_minutes * 100_000.0, now);
+                }
+            });
+            assert_eq!(
+                ended_at(&store, t).await.len(),
+                usize::from(ends),
+                "{worker}"
+            );
+        }
         // Nine channels in ten out of reach, the tenth paid.
         let split = order(&store, "w2").await;
         mine(&store, &split, (t, 60), 0, |h, now| {

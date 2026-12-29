@@ -8,9 +8,9 @@
 //!
 //! A worker name is a *rig*, not a single miner: a seller can point several
 //! miners (e.g. 3× BitAxe) at the same worker name to sell their combined
-//! hashrate as ONE listing. Each miner is still its own connection/session
-//! (own channel + own upstream); the registry just groups them under the shared
-//! worker name. Rent/release act on ALL sessions of a rig at once, and the
+//! hashrate as ONE listing. An SV1 miner is a session of its own; SV2 miners of
+//! one rig can share a session and its upstream. The registry groups the
+//! sessions under the shared worker name. Rent/release act on ALL sessions of a rig at once, and the
 //! rig's status sums their hashrate/work. Distinct worker names stay
 //! independently rentable. This is routing-level grouping only — NOT
 //! channel-aggregation (no extranonce splitting); see the relays.
@@ -131,10 +131,7 @@ impl Registry {
 /// present (so a rented rig reads as rented even mid-switch), else the first.
 fn aggregate(mut parts: Vec<SessionStatus>) -> SessionStatus {
     // Prefer a rented session for the routing-identifying fields.
-    let lead_idx = parts
-        .iter()
-        .position(|p| p.routing == "rented")
-        .unwrap_or(0);
+    let lead_idx = parts.iter().position(|p| p.order_id.is_some()).unwrap_or(0);
     let hashrate_hs: f64 = parts.iter().map(|p| p.hashrate_hs).sum();
     let delivered_work: f64 = parts.iter().map(|p| p.delivered_work).sum();
     let accepted_shares: u64 = parts.iter().map(|p| p.accepted_shares).sum();

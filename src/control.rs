@@ -3,8 +3,8 @@
 //! Protocol-agnostic control surface over a live session.
 //!
 //! The registry and control API don't care whether a session speaks SV1 or
-//! SV2; they hold an [`AnySession`] and call the same operations (switch,
-//! revert, set-default, status). A closed enum, one variant per protocol.
+//! SV2; they hold an [`AnySession`] and call the same operations. A closed enum,
+//! one variant per protocol.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -178,7 +178,7 @@ impl AnySession {
 /// Move every miner of `worker` onto the pools its order names now: retire
 /// its SV2 bundle rig, whose routing names the order and not the pool (a
 /// reconnecting miner would bundle back onto the rig's current upstream), and
-/// drop every session for a fresh handshake. Returns how many connections
+/// drop every session for a fresh handshake. Returns how many sessions
 /// were dropped.
 pub async fn reconnect_worker(
     registry: &crate::registry::Registry,

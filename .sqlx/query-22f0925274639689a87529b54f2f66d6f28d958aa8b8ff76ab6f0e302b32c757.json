@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT worker, pool_url, pool_user, pool_password, pool_authority, advertised_ths, price_per_th_day, price_min_per_th_day, price_max_per_th_day, payout_address, rentable, max_rental_secs FROM rigs",
+  "query": "SELECT worker, pool_url, pool_user, pool_password, pool_authority, advertised_ths, price_per_th_day, rentable, max_rental_secs FROM rigs",
   "describe": {
     "columns": [
       {
@@ -39,28 +39,13 @@
         "type_info": "Float"
       },
       {
-        "name": "price_min_per_th_day",
-        "ordinal": 7,
-        "type_info": "Float"
-      },
-      {
-        "name": "price_max_per_th_day",
-        "ordinal": 8,
-        "type_info": "Float"
-      },
-      {
-        "name": "payout_address",
-        "ordinal": 9,
-        "type_info": "Text"
-      },
-      {
         "name": "rentable",
-        "ordinal": 10,
+        "ordinal": 7,
         "type_info": "Integer"
       },
       {
         "name": "max_rental_secs",
-        "ordinal": 11,
+        "ordinal": 8,
         "type_info": "Integer"
       }
     ],
@@ -76,11 +61,8 @@
       false,
       false,
       false,
-      false,
-      true,
-      false,
       false
     ]
   },
-  "hash": "c02030ce5f55e1ac1d0b1405faaddf8b24d14be873ec9dcf196746a08fc6ba78"
+  "hash": "22f0925274639689a87529b54f2f66d6f28d958aa8b8ff76ab6f0e302b32c757"
 }

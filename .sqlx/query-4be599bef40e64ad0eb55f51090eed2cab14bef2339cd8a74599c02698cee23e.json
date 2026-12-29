@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO rigs (worker, pool_url, pool_user, pool_password, pool_authority, advertised_ths, price_per_th_day, rentable, max_rental_secs) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(worker) DO UPDATE SET pool_url=excluded.pool_url, pool_user=excluded.pool_user, pool_password=excluded.pool_password, pool_authority=excluded.pool_authority, advertised_ths=excluded.advertised_ths, price_per_th_day=excluded.price_per_th_day, rentable=excluded.rentable, max_rental_secs=excluded.max_rental_secs",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": []
+  },
+  "hash": "4be599bef40e64ad0eb55f51090eed2cab14bef2339cd8a74599c02698cee23e"
+}
