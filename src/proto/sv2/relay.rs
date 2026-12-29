@@ -28,9 +28,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail};
+use anyhow::{anyhow, bail, Context};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -39,6 +39,7 @@ use tracing::{debug, error, info, warn};
 
 use stratum_core::bitcoin::hashes::hex::FromHex;
 
+use crate::proto::lines::Lines;
 use crate::proto::sv1::{self, RpcMessage};
 use crate::proto::translate;
 
@@ -62,10 +63,10 @@ use super::keys::NoiseKeys;
 use super::wire::{self, Sv2Frame};
 use crate::control::{AnySession, SessionStatus};
 use crate::orders::OrderStore;
-use crate::proto::{ProxyContext, LOGIN_TIMEOUT};
+use crate::proto::{ProxyContext, LOGIN_TIMEOUT, MINER_LOGIN_TIMEOUT};
 use crate::session::{
-    acked_work, await_answer, pays_nothing, take_acked, take_one, Delivery, Routing, Unanswered,
-    UpstreamTarget, HANGS_UP, LEFT_OUT, SHORT_LIVED, TOO_EASY,
+    await_answer, must_leave, take_acked, take_one, Acked, Delivery, Routing, Unanswered,
+    UpstreamTarget, Worth, HANGS_UP, SHORT_LIVED,
 };
 use crate::share_gate::{DeviceEstimate, ShareGate, Verdict};
 
@@ -444,8 +445,7 @@ struct Channel {
 struct SentShare {
     /// The sequence number the miner gave it, for the answer.
     miner_seq: u32,
-    /// What it is billed at when accepted.
-    billed: f64,
+    worth: Worth,
 }
 
 impl Channel {
@@ -661,11 +661,10 @@ impl Inner {
         }
     }
 
-    /// Book `shares` accepted shares worth `work`.
-    fn book(&mut self, work: f64, shares: u64, by_gate: bool, orders: &OrderStore) {
+    /// Book what the pool acknowledged.
+    fn book(&mut self, acked: Acked, by_gate: bool, orders: &OrderStore) {
         self.delivery.book(
-            work,
-            shares,
+            acked,
             by_gate,
             &self.routing,
             self.upstream_alive,
@@ -1420,7 +1419,8 @@ impl Sv2Session {
                     return;
                 };
                 if let Some(order_id) = inner.routing.order_id() {
-                    self.orders.note_rejected(order_id, code);
+                    self.orders
+                        .note_rejected(order_id, code, share.worth.proven);
                 }
                 wire::rewrite_sequence_number(&mut frame, share.miner_seq);
             } else if let Some((last_seq, count)) = parse_submit_success(&mut frame) {
@@ -1428,15 +1428,9 @@ impl Sv2Session {
                 if let Some(last) = acked.last() {
                     wire::rewrite_sequence_number(&mut frame, last.miner_seq);
                 }
-                let billed: Vec<f64> = acked.iter().map(|share| share.billed).collect();
-                let (work, shares, left_out) = acked_work(billed, count);
+                let worth = acked.iter().map(|share| share.worth).collect();
                 let by_gate = c.gate.is_tracking();
-                inner.book(work, shares, by_gate, &self.orders);
-                if let Some(order_id) = inner.routing.order_id() {
-                    for _ in 0..left_out {
-                        self.orders.note_rejected(order_id, LEFT_OUT.into());
-                    }
-                }
+                inner.book(Acked::new(worth, count), by_gate, &self.orders);
             }
         }
 
@@ -1587,7 +1581,7 @@ impl Sv2Session {
 
 /// An SV1 pool connection for translation, positioned after the handshake.
 struct Sv1UpConn {
-    read: BufReader<OwnedReadHalf>,
+    read: Lines<OwnedReadHalf>,
     write: OwnedWriteHalf,
     extranonce1: Vec<u8>,
     extranonce2_size: u16,
@@ -1634,7 +1628,8 @@ struct Sv1UpState {
     next_extranonce2: u64,
     next_job_id: u32,
     job_map: HashMap<u32, Sv1JobInfo>,
-    first_job_sent: bool,
+    /// The prev-hash of the last job.
+    prev_hash: Option<U256Owned>,
 }
 
 impl Sv1UpState {
@@ -1757,7 +1752,7 @@ fn spawn_sv1_translate_writer(
 fn spawn_sv1_translate_reader(
     session: Arc<Sv2Session>,
     generation: u64,
-    mut read: BufReader<OwnedReadHalf>,
+    mut read: Lines<OwnedReadHalf>,
     state: Arc<Mutex<Sv1UpState>>,
     down_cid: u32,
     prelude: Vec<String>,
@@ -1766,15 +1761,13 @@ fn spawn_sv1_translate_reader(
         for line in prelude {
             handle_sv1_line(&session, generation, &state, down_cid, line.trim()).await;
         }
-        let mut line = String::new();
         let mut last = String::new();
         let reason = loop {
-            line.clear();
-            match read.read_line(&mut line).await {
-                Ok(0) => break "closed by pool".to_string(),
+            let line = match read.next_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => break "closed by pool".to_string(),
                 Err(e) => break e.to_string(),
-                Ok(_) => {}
-            }
+            };
             let l = line.trim();
             if l.is_empty() {
                 continue;
@@ -1810,9 +1803,7 @@ async fn handle_sv1_line(
             let jid = s.next_job_id;
             s.next_job_id = s.next_job_id.wrapping_add(1);
             s.job_map.remove(&jid.wrapping_sub(TRANSLATED_JOBS));
-            // The first job must be future (the miner has no prev-hash yet).
-            let as_future = notify.clean_jobs || !s.first_job_sent;
-            s.first_job_sent = true;
+            let as_future = translate::is_new_block(&notify, &mut s.prev_hash);
             let vra = s.version_mask.is_some();
             if s.extended {
                 s.job_map.insert(
@@ -1982,18 +1973,19 @@ impl Sv2Session {
         };
         let answer = match rejected {
             None => {
-                i.book(share.billed, 1, by_gate, &self.orders);
+                i.book(Acked::new(vec![share.worth], 1), by_gate, &self.orders);
                 // Work units, like the proxy's own answers on this channel.
                 MiningOwned::SubmitSharesSuccess(mining::SubmitSharesSuccess {
                     channel_id: down_cid,
                     last_sequence_number: share.miner_seq,
                     new_submits_accepted_count: 1,
-                    new_shares_sum: share.billed.round().max(1.0) as u64,
+                    new_shares_sum: share.worth.billed.round().max(1.0) as u64,
                 })
             }
             Some(reason) => {
                 if let Some(order_id) = i.routing.order_id() {
-                    self.orders.note_rejected(order_id, reason);
+                    self.orders
+                        .note_rejected(order_id, reason, share.worth.proven);
                 }
                 share_rejected(down_cid, share.miner_seq)
             }
@@ -2356,14 +2348,16 @@ pub async fn handle_seller_miner_sv2(
     ctx: ProxyContext,
     keys: NoiseKeys,
 ) -> anyhow::Result<()> {
-    let _ = miner.set_nodelay(true);
+    let login_by = tokio::time::Instant::now() + MINER_LOGIN_TIMEOUT;
     let stream = accept_noise_connection(miner, keys.public(), keys.secret(), CERT_VALIDITY)
         .await
         .map_err(|e| anyhow!("downstream noise accept: {e:?}"))?;
     let (mut down_read, down_write) = stream.into_split();
 
     // 1. Miner SetupConnection.
-    let setup = read_one(&mut down_read).await?;
+    let setup = tokio::time::timeout_at(login_by, read_one(&mut down_read))
+        .await
+        .context("no SetupConnection in time")??;
     if wire::msg_type(&setup) != common::MESSAGE_TYPE_SETUP_CONNECTION {
         bail!("expected SetupConnection from miner");
     }
@@ -2378,9 +2372,24 @@ pub async fn handle_seller_miner_sv2(
         .map_err(|_| anyhow!("miner writer gone"))?;
 
     // 3. Miner OpenMiningChannel → capture spec + worker.
-    let mut open_frame = read_one(&mut down_read).await?;
+    let mut open_frame = tokio::time::timeout_at(login_by, read_one(&mut down_read))
+        .await
+        .context("no channel open in time")??;
     let MinerOpen { spec, worker } =
         parse_miner_open(&mut open_frame).ok_or_else(|| anyhow!("expected OpenMiningChannel"))?;
+    // Asked here as well as under the gate below: a gate is kept per worker
+    // name, so only a name that is known may have one.
+    let known = ctx.sellers.get(&worker).await?.is_some()
+        || ctx
+            .orders
+            .active_for_worker(&worker, crate::orders::now_ms())
+            .await?
+            .is_some();
+    if !known {
+        warn!(%peer, %worker, "rejected unregistered worker (register-only)");
+        let _ = to_miner.send(open_channel_error(spec.request_id(), "unknown-user")?);
+        bail!("unregistered worker {worker} — register the rig first");
+    }
 
     // 4. Bundle onto this rig's existing SV2 upstream if one is live; else build
     //    a fresh session (which becomes the rig if its upstream ends up SV2).
@@ -2694,14 +2703,14 @@ pub async fn handle_seller_miner_sv2(
                             };
                             let (verdict, seq, billed) = judge_submit(channel, mt, &mut frame);
                             if let Some(d) = verdict.measured() {
-                                inner.delivery.measured(
-                                    d,
-                                    crate::session::live_rental(
-                                        &inner.routing,
-                                        inner.upstream_alive,
-                                    ),
-                                    &session.orders,
+                                let rental = crate::session::live_rental(
+                                    &inner.routing,
+                                    inner.upstream_alive,
                                 );
+                                inner.delivery.measured(d, rental, &session.orders);
+                                if let Some(order_id) = rental {
+                                    session.orders.note_proven(order_id, d, billed);
+                                }
                             }
                             if let Verdict::Withhold { measured } = verdict {
                                 // Met the miner's target, not the pool's: the
@@ -2722,19 +2731,23 @@ pub async fn handle_seller_miner_sv2(
                             if !inner.upstream_alive {
                                 continue;
                             }
-                            if pays_nothing(&inner.routing, billed) {
-                                warn!(%worker, upstream = %inner.active.target.url, billed, "leaving a rental pool whose difficulty pays nothing");
+                            let by_gate = channel.gate.is_tracking();
+                            if let Some(why) = must_leave(&inner.routing, billed, by_gate) {
+                                warn!(%worker, upstream = %inner.active.target.url, billed, why, "leaving the rental pool");
                                 inner.upstream_alive = false;
                                 inner.active.reader.abort();
                                 if let Some(order_id) = inner.routing.order_id() {
-                                    session.orders.leave_pool(order_id, &inner.active.target, TOO_EASY);
+                                    session.orders.leave_pool(order_id, &inner.active.target, why);
                                 }
                                 let _ = session.died_tx.send(inner.active.generation);
                                 continue;
                             }
                             let sent = channel.send_share(SentShare {
                                 miner_seq: seq,
-                                billed,
+                                worth: Worth {
+                                    billed,
+                                    proven: verdict.measured().is_some(),
+                                },
                             });
                             wire::rewrite_sequence_number(&mut frame, sent);
                             inner.delivery.submitted(&inner.label);

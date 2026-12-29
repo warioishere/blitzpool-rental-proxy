@@ -645,3 +645,44 @@ fn a_job_sent_before_the_first_difficulty_is_billed_at_that_difficulty() {
     g.set_upstream_target(&translate::target_from_difficulty(1000.0));
     assert_eq!(g.billed(1), 1000.0);
 }
+
+#[test]
+fn an_honest_pool_pays_what_the_gate_proves() {
+    // The rental's rule against underpaying pools compares the two, so they
+    // must come to the same over changes of the pool's difficulty, whose first
+    // shares are still found on the job from before.
+    let mut g = gate();
+    let (mut proven, mut billed) = (0.0, 0.0);
+    let mut nonce = 0;
+    for (i, target) in [0x3f, 0x0f, 0x1f, 0x3f, 0x0f].into_iter().enumerate() {
+        g.set_upstream_target(&easy_target(0x00, target));
+        for job_id in [i as u32 + 1, i as u32 + 2] {
+            if job_id == i as u32 + 2 {
+                g.on_extended_job(job(job_id));
+                g.on_prev_hash(prev_hash(job_id));
+            }
+            for _ in 0..8_000 {
+                nonce += 1;
+                let (worth, bound) = (g.billed(job_id), g.pool_bound(job_id));
+                let verdict = g.check_extended(&share(job_id, nonce));
+                proven += verdict.measured().unwrap_or(0.0);
+                if le_leq(&oracle_hash(nonce), &bound.to_le_bytes()) {
+                    assert!(matches!(verdict, Verdict::Forward { .. }));
+                    billed += worth;
+                }
+            }
+        }
+    }
+    // About 250 paid shares, so 0.75 is four standard deviations away.
+    let ratio = billed / proven;
+    assert!((0.75..1.33).contains(&ratio), "{ratio}");
+}
+
+#[test]
+fn a_pool_target_of_zero_is_a_difficulty_out_of_reach_and_not_none() {
+    let mut g = gate();
+    g.set_upstream_target(&[0; 32]);
+    g.on_extended_job(job(2));
+    g.on_prev_hash(prev_hash(2));
+    assert!(g.billed(2) > 1e60, "{}", g.billed(2));
+}

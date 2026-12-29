@@ -166,14 +166,23 @@ fn notification_params(line: &str, method: &str) -> Option<serde_json::Value> {
     v.get("params").cloned()
 }
 
+/// Whether `notify` starts a new block, given the prev-hash of the job before,
+/// which it replaces. Most pools say so with `clean_jobs`; the prev-hash is what
+/// makes it true.
+pub fn is_new_block(notify: &server_to_client::Notify, last: &mut Option<U256Owned>) -> bool {
+    let prev_hash = Some(notify.prev_hash.0.clone());
+    let changed = *last != prev_hash;
+    *last = prev_hash;
+    notify.clean_jobs || changed
+}
+
 /// Build an SV2 `NewExtendedMiningJob` (and, for a block change, the activating
 /// `SetNewPrevHash`) from an SV1 `mining.notify`.
 ///
 /// Per SV2 §7 a block-change job is a **future** job: it is sent first with an
 /// empty `ntime_start` and then activated by `SetNewPrevHash`. A same-block job is
 /// immediate (`ntime_start` set, no prev-hash). The caller decides `as_future`
-/// (true on a clean job or the first job of a channel, which has no prev-hash
-/// yet). `job_id` is the proxy-assigned SV2 id; the caller maps it back to the
+/// ([`is_new_block`]). `job_id` is the proxy-assigned SV2 id; the caller maps it back to the
 /// pool's string job id for the eventual `mining.submit`.
 pub fn sv1_notify_to_sv2_job(
     notify: &server_to_client::Notify,

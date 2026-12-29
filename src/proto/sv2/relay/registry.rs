@@ -51,6 +51,11 @@ impl Sv2RigRegistry {
             .clone()
     }
 
+    #[cfg(test)]
+    pub(super) async fn gate_count(&self) -> usize {
+        self.gates.lock().await.len()
+    }
+
     /// The bundle-target rig for a worker, if one is registered.
     pub(super) async fn get(&self, worker: &str) -> Option<Arc<Sv2Session>> {
         self.rigs.lock().await.get(worker).cloned()

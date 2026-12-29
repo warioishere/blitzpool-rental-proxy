@@ -72,6 +72,24 @@ cargo build --release
 SQL queries are checked at compile time against the committed `.sqlx/`
 cache; set `SQLX_OFFLINE=true` to build without a database.
 
+## Configuration
+
+Read from the environment at boot. A setting that cannot be used stops the
+start with an error.
+
+| Variable | Default | |
+|---|---|---|
+| `RENTAL_PROXY_LISTEN` | `0.0.0.0:3333` | port for the miners, SV1 and SV2 |
+| `RENTAL_PROXY_POOL_URL` | unset | `host:port` of the pool SV1 miners handshake with before their worker is known; unset = no SV1 miners |
+| `RENTAL_PROXY_POOL_USER`, `_PASS`, `_AUTHORITY` | | account, password and SV2 authority key at that pool |
+| `RENTAL_PROXY_SV2_SECRET_FILE` | unset | file with the proxy's SV2 key, created on the first start; unset = a new key on every start |
+| `RENTAL_PROXY_SV2_SECRET` | unset | the key itself, instead of a file |
+| `RENTAL_PROXY_DB` | `sqlite://rental-proxy.db` | state database |
+| `RENTAL_PROXY_API` | `127.0.0.1:8080` | control API address |
+| `RENTAL_PROXY_API_TOKEN` | unset | bearer token of the control API; unset = every request is refused |
+| `RENTAL_PROXY_ELECTRUM` | unset | `tcp://` or `ssl://host:port` of an Electrum server; unset = buyer pools are not checked for the right chain |
+| `RENTAL_PROXY_ELECTRUM_CERT_SHA256` | unset | pins that server's certificate |
+
 ## References (inspiration, not dependencies)
 
 - `miningmeter/stratum-proxy` (Go) — the per-worker-owns-an-upstream shape +

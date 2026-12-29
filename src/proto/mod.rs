@@ -8,6 +8,7 @@
 //! - [`sv2`]: Stratum V2 miners (Noise transport, channel relay).
 //! - [`translate`]: SV1<->SV2 job/share translation, used when the miner and
 //!   its current pool speak different protocols.
+//! - [`lines`]: bounded line reader for the SV1 side.
 //! - [`detect`]: first-byte SV1/SV2 classification of the shared listen port.
 
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use crate::session::UpstreamTarget;
 use crate::store::SellerStore;
 
 pub mod detect;
+pub mod lines;
 pub mod relay;
 pub mod sv1;
 pub mod sv2;
@@ -41,9 +43,15 @@ pub struct LoginRefused(pub String);
 /// protocol.
 pub(crate) const LOGIN_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 
-/// How long the network path to a pool may be dead before the connection is
-/// given up. Without it a path that drops packets in silence ends no read, and
-/// the miners behind it keep hashing a stale job.
+/// How long a miner may take to name its worker. The port is open to anyone, and
+/// every connection holds a file descriptor and, on SV1, one at the pool.
+pub(crate) const MINER_LOGIN_TIMEOUT: Duration =
+    Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+
+/// How long the network path to a peer may be dead before the connection is
+/// given up. Without it a path that drops packets in silence ends no read: the
+/// miners behind a pool keep hashing a stale job, and a miner that is gone
+/// still counts as connected.
 const DEAD_PATH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Open the TCP connection to a pool. Every pool connection starts here; an
@@ -53,8 +61,14 @@ pub(crate) async fn connect_tcp(url: &str) -> anyhow::Result<TcpStream> {
         .await
         .map_err(|_| anyhow::anyhow!("connect upstream {url} timed out"))?
         .with_context(|| format!("connect upstream {url}"))?;
+    prepare(&tcp)?;
+    Ok(tcp)
+}
+
+/// Set a connection up to send at once and to notice a dead path.
+pub(crate) fn prepare(tcp: &TcpStream) -> std::io::Result<()> {
     let _ = tcp.set_nodelay(true);
-    let socket = socket2::SockRef::from(&tcp);
+    let socket = socket2::SockRef::from(tcp);
     // Keepalive covers an idle connection, the user timeout one with
     // unacknowledged shares on it.
     socket.set_tcp_keepalive(
@@ -63,8 +77,7 @@ pub(crate) async fn connect_tcp(url: &str) -> anyhow::Result<TcpStream> {
             .with_interval(DEAD_PATH_TIMEOUT / 6)
             .with_retries(3),
     )?;
-    socket.set_tcp_user_timeout(Some(DEAD_PATH_TIMEOUT))?;
-    Ok(tcp)
+    socket.set_tcp_user_timeout(Some(DEAD_PATH_TIMEOUT))
 }
 
 /// Shared, protocol-independent state handed to every connection handler.

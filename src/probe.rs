@@ -12,7 +12,6 @@ use stratum_core::bitcoin::hashes::Hash;
 use stratum_core::bitcoin::BlockHash;
 use stratum_core::mining_sv2 as mining;
 use stratum_core::sv1_api::server_to_client::Notify;
-use tokio::io::AsyncBufReadExt;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
@@ -141,6 +140,18 @@ async fn first_job(
     }
 }
 
+/// Refuse a pool whose extranonce the proxy cannot follow the work with: a
+/// rental leaves such a pool with its first share.
+fn provable(extranonce: usize) -> Result<(), PoolRefusal> {
+    if extranonce > crate::share_gate::MAX_EXTRANONCE {
+        return Err(refuse(
+            RefusalCode::NotStratum,
+            format!("an extranonce of {extranonce} bytes; 32 is the most there can be"),
+        ));
+    }
+    Ok(())
+}
+
 /// Time left until `deadline`, capped at `cap`.
 fn left(deadline: Instant, cap: Duration) -> Duration {
     deadline.saturating_duration_since(Instant::now()).min(cap)
@@ -174,6 +185,7 @@ async fn sv1_first_job(
             ))
         }
     };
+    provable(conn.extranonce1.len() / 2 + conn.extranonce2_size as usize)?;
     if let Some(n) = conn
         .prelude
         .iter()
@@ -182,14 +194,12 @@ async fn sv1_first_job(
         return job_from_notify(&n, "sv1");
     }
     let wait = async {
-        let mut line = String::new();
         loop {
-            line.clear();
-            match conn.read.read_line(&mut line).await {
-                Ok(0) => return Err("the pool closed the connection".to_string()),
+            let line = match conn.read.next_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => return Err("the pool closed the connection".to_string()),
                 Err(e) => return Err(e.to_string()),
-                Ok(_) => {}
-            }
+            };
             if let Some(n) = translate::notify_from_line(&line) {
                 return Ok(n);
             }
@@ -232,7 +242,7 @@ async fn sv2_first_job(
     )
     .await;
     match open {
-        Ok(Ok(_)) => {}
+        Ok(Ok(info)) => provable(info.extranonce_prefix.len() + usize::from(info.extranonce_size))?,
         Ok(Err(e)) => {
             return Err(match e.downcast_ref::<LoginRefused>() {
                 Some(r) => refuse(RefusalCode::AuthRefused, r.0.clone()),
@@ -393,6 +403,8 @@ pub(crate) mod tests {
         /// Like `Silent`, accepting every share: difficulty 5000 right after
         /// the subscribe reply, "512" (a string) after each share.
         Retargets,
+        /// Sends a job, and one on a new block without saying `clean_jobs`.
+        QuietBlock,
         /// Accept the login and close the connection.
         HangsUp,
         /// Like `Silent`, sending this line some time after the login.
@@ -487,6 +499,18 @@ pub(crate) mod tests {
                             }
                             Sv1Pool::JobFor { worker, .. } if req["params"][0] != json!(worker) => json!({"id": id, "result": false, "error": [24, "Unauthorized worker", null]}).to_string(),
                             Sv1Pool::Refuse => json!({"id": id, "result": false, "error": [24, "Unauthorized worker", null]}).to_string(),
+                            Sv1Pool::QuietBlock => {
+                                let job = |id: &str, prev, clean| json!({"id": null, "method": "mining.notify", "params": [
+                                    id, sv1_prevhash(prev), "0200000001", "ffffffff", [],
+                                    "20000000", "1702f4d5", "65000000", clean
+                                ]});
+                                format!(
+                                    "{}\n{}\n{}",
+                                    json!({"id": id, "result": true, "error": null}),
+                                    job("1", [1; 32], true),
+                                    job("2", [2; 32], false)
+                                )
+                            }
                             Sv1Pool::HangsUp => {
                                 let ok = json!({"id": id, "result": true, "error": null});
                                 let _ = w.write_all(format!("{ok}\n").as_bytes()).await;
@@ -595,6 +619,14 @@ pub(crate) mod tests {
     fn block1_hash() -> [u8; 32] {
         let header: Header = deserialize_hex(BLOCK1_HEADER).unwrap();
         header.block_hash().to_byte_array()
+    }
+
+    #[tokio::test]
+    async fn a_pool_whose_work_cannot_be_followed_is_refused() {
+        let extranonce1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let pool = sv1_pool(Sv1Pool::Idle { extranonce1 }).await;
+        let refusal = probe_pool(&pool, "w", None).await.unwrap_err();
+        assert!(refusal.detail.contains("34 bytes"), "{}", refusal.detail);
     }
 
     #[tokio::test]

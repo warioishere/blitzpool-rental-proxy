@@ -26,19 +26,20 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use super::lines::{Lines, MINER_LINE};
 use super::sv1::{self, PoolConn, RpcMessage};
-use super::ProxyContext;
+use super::{ProxyContext, MINER_LOGIN_TIMEOUT};
 use crate::control::{AnySession, SessionStatus};
 use crate::session::{
-    acked_work, await_answer, pays_nothing, take_acked, take_one, Delivery, Routing, Unanswered,
-    UpstreamTarget, HANGS_UP, LEFT_OUT, SHORT_LIVED, TOO_EASY,
+    await_answer, must_leave, take_acked, take_one, Acked, Delivery, Routing, Unanswered,
+    UpstreamTarget, Worth, HANGS_UP, SHORT_LIVED,
 };
 use crate::share_gate::{Sv1Gate, Verdict};
 
@@ -133,8 +134,8 @@ struct ActiveUpstream {
 struct Request {
     /// The id the miner gave it, for the answer.
     id: Option<Value>,
-    /// What it is billed at when accepted, for a share.
-    billed: Option<f64>,
+    /// For a share, what it is worth.
+    share: Option<Worth>,
 }
 
 /// The first id for a miner's request, above those of the proxy's own handshake.
@@ -191,22 +192,21 @@ impl Inner {
 
     /// Number the miner's request `msg` for the upstream, and wait for its
     /// answer.
-    fn send_request(&mut self, msg: &mut RpcMessage, billed: Option<f64>) {
+    fn send_request(&mut self, msg: &mut RpcMessage, share: Option<Worth>) {
         let id = self.next_request_id;
         self.next_request_id = id.wrapping_add(1).max(FIRST_REQUEST_ID);
         let request = Request {
             id: msg.id.replace(json!(id)),
-            billed,
+            share,
         };
         await_answer(&mut self.pending, id, request);
     }
 
-    /// Book `shares` accepted shares worth `work`.
-    fn book(&mut self, work: f64, shares: u64, orders: &crate::orders::OrderStore) {
+    /// Book what the pool acknowledged.
+    fn book(&mut self, acked: Acked, orders: &crate::orders::OrderStore) {
         let by_gate = self.gate_tracking();
         self.delivery.book(
-            work,
-            shares,
+            acked,
             by_gate,
             &self.routing,
             self.upstream_alive,
@@ -449,13 +449,14 @@ impl Session {
                     return true;
                 };
                 msg.id = request.id;
-                match request.billed {
-                    Some(billed) if matches!(&msg.result, Some(Value::Bool(true))) => {
-                        i.book(billed, 1, &self.orders)
+                match request.share {
+                    Some(share) if matches!(&msg.result, Some(Value::Bool(true))) => {
+                        i.book(Acked::new(vec![share], 1), &self.orders)
                     }
-                    Some(_) => {
+                    Some(share) => {
                         if let Some(order_id) = i.routing.order_id() {
-                            self.orders.note_rejected(order_id, msg.reject_reason());
+                            self.orders
+                                .note_rejected(order_id, msg.reject_reason(), share.proven);
                         }
                     }
                     None => {}
@@ -479,6 +480,7 @@ impl Session {
             // What the share is billed at if the pool accepts it. Without a job
             // of its own to go by, that is the current difficulty.
             let mut billed = 1.0;
+            let mut proven = true;
             if msg.method.as_deref() == Some("mining.submit") {
                 let submit = parse_submit(&msg);
                 if let Some(g) = &i.gate {
@@ -489,12 +491,13 @@ impl Session {
                     (Some(g), None) => g.unplaced(),
                     (None, _) => Verdict::Forward { measured: None },
                 };
+                proven = i.gate.is_none() || verdict.measured().is_some();
                 if let Some(d) = verdict.measured() {
-                    i.delivery.measured(
-                        d,
-                        crate::session::live_rental(&i.routing, i.upstream_alive),
-                        &self.orders,
-                    );
+                    let rental = crate::session::live_rental(&i.routing, i.upstream_alive);
+                    i.delivery.measured(d, rental, &self.orders);
+                    if let Some(order_id) = rental {
+                        self.orders.note_proven(order_id, d, billed);
+                    }
                 }
                 if let Verdict::Withhold { .. } = verdict {
                     // Met the miner's target, not the pool's: the pool would
@@ -505,6 +508,9 @@ impl Session {
                     return;
                 }
             }
+            // No gate yet means no pool yet.
+            let by_gate = i.gate.as_ref().is_none_or(Sv1Gate::is_tracking);
+            let leave = must_leave(&i.routing, billed, by_gate);
             match msg.method.as_deref() {
                 Some("mining.authorize") => {
                     // The proxy authorizes upstream itself (with the pool/buyer
@@ -516,18 +522,19 @@ impl Session {
                 // Without the pool the share goes nowhere, and must not count
                 // as one the pool left unanswered.
                 Some("mining.submit") if !i.upstream_alive => return,
-                Some("mining.submit") if pays_nothing(&i.routing, billed) => {
-                    warn!(worker = %i.label, upstream = %i.active.target.url, billed, "leaving a rental pool whose difficulty pays nothing");
+                Some("mining.submit") if leave.is_some() => {
+                    let why = leave.unwrap_or_default();
+                    warn!(worker = %i.label, upstream = %i.active.target.url, billed, why, "leaving the rental pool");
                     i.upstream_alive = false;
                     i.active.reader.abort();
                     if let Some(order_id) = i.routing.order_id() {
-                        self.orders.leave_pool(order_id, &i.active.target, TOO_EASY);
+                        self.orders.leave_pool(order_id, &i.active.target, why);
                     }
                     let _ = self.died_tx.send(i.active.generation);
                     return;
                 }
                 Some("mining.submit") => {
-                    i.send_request(&mut msg, Some(billed));
+                    i.send_request(&mut msg, Some(Worth { billed, proven }));
                     i.delivery.submitted(&i.label);
                     submit_order = i.routing.order_id().map(str::to_string);
                     let up_worker = upstream_worker(&i.active.target.user, &i.label);
@@ -1019,15 +1026,9 @@ impl Session {
             return;
         }
         let acked = take_acked(&mut i.pending, last_seq, count);
-        let billed: Vec<f64> = acked.iter().filter_map(|r| r.billed).collect();
-        let (work, shares, left_out) = acked_work(billed, count);
-        i.book(work, shares, &self.orders);
-        if let Some(order_id) = i.routing.order_id() {
-            for _ in 0..left_out {
-                self.orders.note_rejected(order_id, LEFT_OUT.into());
-            }
-        }
-        for share in acked.into_iter().filter(|r| r.billed.is_some()) {
+        let sent = acked.iter().filter_map(|request| request.share).collect();
+        i.book(Acked::new(sent, count), &self.orders);
+        for share in acked.into_iter().filter(|r| r.share.is_some()) {
             self.send_submit_result(share.id, true);
         }
     }
@@ -1043,7 +1044,8 @@ impl Session {
             return;
         };
         if let (Some(reason), Some(order_id)) = (reason, i.routing.order_id()) {
-            self.orders.note_rejected(order_id, reason);
+            let proven = share.share.is_some_and(|share| share.proven);
+            self.orders.note_rejected(order_id, reason, proven);
         }
         self.send_submit_result(share.id, false);
     }
@@ -1126,10 +1128,9 @@ fn spawn_draining_writer(
 fn spawn_upstream_reader(
     session: Arc<Session>,
     generation: u64,
-    reader: BufReader<OwnedReadHalf>,
+    mut lines: Lines<OwnedReadHalf>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut lines = reader.lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if line.trim().is_empty() {
                 continue;
@@ -1194,7 +1195,6 @@ pub async fn handle_seller_miner(
             .filter(|o| o.is_live(crate::orders::now_ms())),
         _ => None,
     };
-    let _ = miner.set_nodelay(true);
     let (miner_r, miner_w) = miner.into_split();
 
     // Connect + handshake the upstream (protocol auto-detected). A hint names
@@ -1312,9 +1312,10 @@ pub async fn handle_seller_miner(
 
     // Miner reader loop (runs on this task): answer handshake locally, relay
     // the rest to the active upstream.
-    let mut lines = BufReader::new(miner_r).lines();
+    let mut lines = Lines::new(miner_r, MINER_LINE);
     // The worker this connection mines as, from its first authorize.
     let mut authorized: Option<String> = None;
+    let login_by = tokio::time::Instant::now() + MINER_LOGIN_TIMEOUT;
     let result: anyhow::Result<()> = async {
         loop {
             let line = tokio::select! {
@@ -1331,6 +1332,9 @@ pub async fn handle_seller_miner(
                     Some(l) => l,
                     None => break,
                 },
+                _ = tokio::time::sleep_until(login_by), if authorized.is_none() => {
+                    anyhow::bail!("no login in time");
+                }
             };
             if line.trim().is_empty() {
                 continue;
@@ -1733,7 +1737,7 @@ mod tests {
                 1,
                 Request {
                     id: None,
-                    billed: Some(1000.0),
+                    share: None,
                 },
             );
             await_answer(
@@ -1741,7 +1745,7 @@ mod tests {
                 2,
                 Request {
                     id: None,
-                    billed: Some(1000.0),
+                    share: None,
                 },
             );
         }
@@ -2378,10 +2382,15 @@ pub(crate) mod sv2_translate_tests {
     /// Mine one share on a pool that sets a tiny difficulty after the login;
     /// whether the proxy then drops the miner to leave that pool.
     async fn dropped_on_a_tiny_difficulty(rented: bool) -> bool {
+        dropped_with_a_share(Sv1Pool::Says(TINY), rented).await
+    }
+
+    /// Mine one share on `pool`; whether the proxy then drops the miner.
+    async fn dropped_with_a_share(pool: Sv1Pool, rented: bool) -> bool {
         use crate::probe::tests::sv1_pool;
         let worker = "bc1qSELLER.rig1";
         let (ctx, _) = sv1_proxy_state(&sv1_pool(Sv1Pool::Silent).await).await;
-        let pool = sv1_pool(Sv1Pool::Says(TINY)).await;
+        let pool = sv1_pool(pool).await;
         if rented {
             let order = ctx.orders.create(worker.into(), pool, None, 0, 1.0, 0.0);
             order.await.unwrap();
@@ -2393,7 +2402,12 @@ pub(crate) mod sv2_translate_tests {
             ctx.sellers.set(worker.into(), rig).await.unwrap();
         }
         let proxy_addr = spawn_sv1_proxy(ctx).await;
-        let mut miner = MockSv1Miner::connect(proxy_addr).await;
+        let mut miner = MockSv1Miner::connect_from(
+            proxy_addr,
+            // An address of its own, for the reconnect hints.
+            "127.0.0.52".parse().unwrap(),
+        )
+        .await;
         login_sv1(&mut miner, worker, true).await;
         tokio::time::sleep(Duration::from_millis(600)).await;
         let params = json!([worker, "1", "00000000", "65000000", "00000000"]);
@@ -2409,6 +2423,15 @@ pub(crate) mod sv2_translate_tests {
     #[tokio::test]
     async fn a_rental_leaves_a_pool_whose_difficulty_pays_nothing() {
         assert!(dropped_on_a_tiny_difficulty(true).await);
+    }
+
+    #[tokio::test]
+    async fn a_rental_leaves_a_pool_whose_work_cannot_be_followed() {
+        let extranonce1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        for rented in [true, false] {
+            let pool = Sv1Pool::Idle { extranonce1 };
+            assert_eq!(dropped_with_a_share(pool, rented).await, rented);
+        }
     }
 
     #[tokio::test]
@@ -2518,6 +2541,41 @@ pub(crate) mod sv2_translate_tests {
     #[tokio::test]
     async fn sv1_shares_under_one_request_id_are_each_billed() {
         assert_eq!(billed_on_a_raising_pool([4, 4]).await, (2, 2000.0));
+    }
+
+    #[tokio::test]
+    async fn deleting_a_rig_drops_its_miners() {
+        use crate::probe::tests::sv1_pool;
+        use tower::ServiceExt;
+        let worker = "bc1qSELLER.rig1";
+        let pool = sv1_pool(Sv1Pool::Silent).await;
+        let (ctx, app) = sv1_proxy_state(&pool).await;
+        let rig = crate::store::Rig {
+            default_pool: pool,
+            ..Default::default()
+        };
+        ctx.sellers.set(worker.into(), rig).await.unwrap();
+        let proxy_addr = spawn_sv1_proxy(ctx).await;
+        let mut miner = MockSv1Miner::connect(proxy_addr).await;
+        login_sv1(&mut miner, worker, true).await;
+        let req = axum::http::Request::delete(format!("/api/sellers/{worker}"))
+            .header("authorization", "Bearer t")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(app.oneshot(req).await.unwrap().status().is_success());
+        await_sv1_closed(&mut miner).await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_names_no_worker_is_closed() {
+        let pool = crate::probe::tests::sv1_pool(Sv1Pool::Silent).await;
+        let (ctx, _) = sv1_proxy_state(&pool).await;
+        let proxy_addr = spawn_sv1_proxy(ctx).await;
+        let mut miner = MockSv1Miner::connect(proxy_addr).await;
+        miner
+            .send(r#"{"id":2,"method":"mining.subscribe","params":["miner/1"]}"#)
+            .await;
+        await_sv1_closed(&mut miner).await;
     }
 
     #[tokio::test]

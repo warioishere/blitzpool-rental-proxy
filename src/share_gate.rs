@@ -78,6 +78,10 @@ pub const VARDIFF_TICK: Duration = Duration::from_secs(15);
 /// this is judged on the current targets.
 const JOB_TARGETS: usize = 64;
 
+/// The longest extranonce, fixed and rolled part together, that a gate can
+/// track: what SV2 allows.
+pub const MAX_EXTRANONCE: usize = 32;
+
 /// What to do with one share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Verdict {
@@ -183,6 +187,11 @@ fn target_from_le(bytes: &[u8]) -> Target {
     let mut le = [0xffu8; 32];
     if bytes.len() == 32 {
         le.copy_from_slice(bytes);
+    }
+    if le == [0; 32] {
+        // No hash meets it. The hardest one that any could stands for it: a
+        // difficulty out of reach, where zero has none at all.
+        le[0] = 1;
     }
     Target::from_le_bytes(le)
 }
@@ -652,7 +661,8 @@ pub struct Sv1Gate {
     /// Tracked job id → that job's block version, to rebuild a rolled version.
     job_versions: HashMap<u32, u32>,
     next_job_id: u32,
-    has_prev_hash: bool,
+    /// The prev-hash of the last job.
+    prev_hash: Option<U256Owned>,
     /// The miner difficulty last sent, so an unchanged one is not repeated.
     sent_difficulty: Option<f64>,
 }
@@ -678,7 +688,7 @@ impl Sv1Gate {
             job_order: VecDeque::new(),
             job_versions: HashMap::new(),
             next_job_id: 1,
-            has_prev_hash: false,
+            prev_hash: None,
             sent_difficulty: None,
         }
     }
@@ -759,13 +769,12 @@ impl Sv1Gate {
         self.job_ids.insert(notify.job_id.clone(), id);
         self.job_order.push_back((notify.job_id.clone(), id));
         self.job_versions.insert(id, notify.version.0);
-        let as_future = notify.clean_jobs || !self.has_prev_hash;
+        let as_future = translate::is_new_block(notify, &mut self.prev_hash);
         match translate::sv1_notify_to_sv2_job(notify, 0, id, as_future, true) {
             Ok((job, prev)) => {
                 self.gate.on_extended_job(job);
                 if let Some(p) = prev {
                     self.gate.on_prev_hash(p);
-                    self.has_prev_hash = true;
                 }
             }
             Err(e) => debug!(error = %e, "share gate: notify not tracked"),

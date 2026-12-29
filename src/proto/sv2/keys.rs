@@ -3,11 +3,14 @@
 //! The proxy's SV2 Noise authority keypair.
 //!
 //! The proxy is the Noise responder to the miner, so it needs a static
-//! authority keypair. It is read from `RENTAL_PROXY_SV2_SECRET` (the base58
-//! secret-key encoding used across the SV2 ecosystem) or generated at boot. The
-//! public key is what a miner would pin to authenticate the proxy; miners that
-//! connect without pinning (`None` authority) work regardless.
+//! authority keypair, in the base58 secret-key encoding used across the SV2
+//! ecosystem. The public key is what a miner pins to authenticate the proxy;
+//! miners that connect without pinning (`None` authority) work regardless.
 
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+
+use anyhow::Context;
 use secp256k1::{Secp256k1, SecretKey};
 use stratum_apps::key_utils::{Secp256k1PublicKey, Secp256k1SecretKey};
 
@@ -39,19 +42,18 @@ impl NoiseKeys {
     ///    (0600) with a fresh key on first boot, then reused. This gives the
     ///    proxy a **stable identity across restarts** so SV2 miners can pin it.
     /// 3. Otherwise a fresh ephemeral key (changes every restart).
-    pub fn from_env_or_generate() -> Self {
-        if let Ok(s) = std::env::var("RENTAL_PROXY_SV2_SECRET") {
-            match Self::from_secret_str(&s) {
-                Ok(k) => return k,
-                Err(e) => {
-                    tracing::warn!(error = %e, "RENTAL_PROXY_SV2_SECRET invalid; trying file/ephemeral")
-                }
-            }
+    ///
+    /// A configured key that cannot be used is an error. Under another key the
+    /// proxy would look fine and turn away every miner that pins this one.
+    pub fn from_env_or_generate() -> anyhow::Result<Self> {
+        let var = |name| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        if let Some(secret) = var("RENTAL_PROXY_SV2_SECRET") {
+            return Self::from_secret_str(secret.trim()).context("RENTAL_PROXY_SV2_SECRET");
         }
-        if let Ok(path) = std::env::var("RENTAL_PROXY_SV2_SECRET_FILE") {
-            if !path.trim().is_empty() {
-                return Self::from_file_or_create(path.trim());
-            }
+        if let Some(path) = var("RENTAL_PROXY_SV2_SECRET_FILE") {
+            let path = path.trim();
+            return Self::from_file_or_create(path)
+                .with_context(|| format!("RENTAL_PROXY_SV2_SECRET_FILE {path}"));
         }
         let k = Self::generate();
         tracing::warn!(
@@ -59,41 +61,33 @@ impl NoiseKeys {
             "generated EPHEMERAL SV2 Noise authority key — it changes on restart; \
              set RENTAL_PROXY_SV2_SECRET_FILE to persist it"
         );
-        k
+        Ok(k)
     }
 
-    /// Load the secret from `path`, or generate one and persist it (0600).
-    fn from_file_or_create(path: &str) -> Self {
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            let s = contents.trim();
-            if !s.is_empty() {
-                match Self::from_secret_str(s) {
-                    Ok(k) => {
-                        tracing::info!(public_key = %k.public_b58(), path, "loaded persisted SV2 Noise authority key");
-                        return k;
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, path, "persisted SV2 secret invalid; regenerating")
-                    }
-                }
+    /// Load the secret from `path`; when there is no such file, generate one
+    /// and persist it (0600).
+    fn from_file_or_create(path: &str) -> anyhow::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(contents) => {
+                let k = Self::from_secret_str(contents.trim())?;
+                tracing::info!(public_key = %k.public_b58(), path, "loaded persisted SV2 Noise authority key");
+                Ok(k)
             }
-        }
-        let k = Self::generate();
-        let secret: String = k.secret().into();
-        match std::fs::write(path, format!("{secret}\n")) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-                }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let k = Self::generate();
+                let secret: String = k.secret().into();
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)?;
+                writeln!(file, "{secret}")?;
+                file.sync_all()?;
                 tracing::info!(public_key = %k.public_b58(), path, "generated + persisted SV2 Noise authority key");
+                Ok(k)
             }
-            Err(e) => {
-                tracing::warn!(error = %e, path, "could not persist SV2 secret; key is ephemeral this run")
-            }
+            Err(e) => Err(e.into()),
         }
-        k
     }
 
     /// The key_utils secret wrapper (consumed by `accept_noise_connection`).
@@ -152,12 +146,28 @@ mod tests {
         let p = path.to_str().unwrap();
         let _ = std::fs::remove_file(&path);
         // First call generates + writes; second call must reload the same key.
-        let first = NoiseKeys::from_file_or_create(p).public_b58();
-        let second = NoiseKeys::from_file_or_create(p).public_b58();
+        let first = NoiseKeys::from_file_or_create(p).unwrap().public_b58();
+        let second = NoiseKeys::from_file_or_create(p).unwrap().public_b58();
         assert_eq!(
             first, second,
             "persisted key must be stable across restarts"
         );
+        // A damaged file is reported and left as it is.
+        std::fs::write(&path, "damaged").unwrap();
+        assert!(NoiseKeys::from_file_or_create(p).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "damaged");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_new_key_file_is_private_and_an_unusable_path_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("srp_sv2_new_{}.b58", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        NoiseKeys::from_file_or_create(path.to_str().unwrap()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = std::fs::remove_file(&path);
+        assert!(NoiseKeys::from_file_or_create("/nonexistent/key").is_err());
     }
 }

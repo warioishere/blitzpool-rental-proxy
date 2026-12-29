@@ -14,10 +14,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 
+use crate::proto::lines::{Lines, POOL_LINE};
 use crate::proto::translate::{self, UPSTREAM_PROBE_TIMEOUT, VERSION_ROLLING_MASK};
 use crate::proto::LOGIN_TIMEOUT;
 use crate::session::UpstreamTarget;
@@ -182,7 +183,7 @@ pub fn version_rolling_mask_hex() -> String {
 
 /// A connected SV1 pool, positioned after the handshake.
 pub struct PoolConn {
-    pub read: BufReader<OwnedReadHalf>,
+    pub read: Lines<OwnedReadHalf>,
     pub write: OwnedWriteHalf,
     /// The pool's extranonce1, hex as it came in the subscribe result.
     pub extranonce1: String,
@@ -231,7 +232,7 @@ pub async fn handshake_over(
     configure: Option<&RpcMessage>,
 ) -> anyhow::Result<PoolConn> {
     let (r, mut write) = tcp.into_split();
-    let mut read = BufReader::new(r);
+    let mut read = Lines::new(r, POOL_LINE);
     let mut prelude: Vec<String> = Vec::new();
 
     let version_mask = match configure {
@@ -279,7 +280,7 @@ pub async fn handshake_over(
 /// most `limit`. Any notifications that interleave the handshake are pushed to
 /// `prelude`.
 async fn read_response(
-    reader: &mut BufReader<OwnedReadHalf>,
+    reader: &mut Lines<OwnedReadHalf>,
     prelude: &mut Vec<String>,
     limit: Duration,
 ) -> anyhow::Result<RpcMessage> {
@@ -289,7 +290,7 @@ async fn read_response(
 }
 
 async fn first_response(
-    reader: &mut BufReader<OwnedReadHalf>,
+    reader: &mut Lines<OwnedReadHalf>,
     prelude: &mut Vec<String>,
 ) -> anyhow::Result<RpcMessage> {
     read_response(reader, prelude, UPSTREAM_PROBE_TIMEOUT)
@@ -298,15 +299,13 @@ async fn first_response(
 }
 
 async fn next_response(
-    reader: &mut BufReader<OwnedReadHalf>,
+    reader: &mut Lines<OwnedReadHalf>,
     prelude: &mut Vec<String>,
 ) -> anyhow::Result<RpcMessage> {
-    let mut line = String::new();
     loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
+        let Some(line) = reader.next_line().await? else {
             anyhow::bail!("sv1 upstream closed during handshake");
-        }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -410,7 +409,7 @@ mod tests {
 
         let stream = TcpStream::connect(addr).await.unwrap();
         let (r, _w) = stream.into_split();
-        let mut reader = BufReader::new(r);
+        let mut reader = Lines::new(r, POOL_LINE);
         let mut prelude: Vec<String> = Vec::new();
         let resp = read_response(&mut reader, &mut prelude, LOGIN_TIMEOUT)
             .await

@@ -9,6 +9,7 @@ use stratum_core::mining_sv2::{
     NewExtendedMiningJobOwned, SetNewPrevHashOwned, SubmitSharesExtendedOwned, SubmitSharesSuccess,
     UpdateChannelOwned,
 };
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
 
 fn ext_target(url: &str, user: &str) -> UpstreamTarget {
@@ -4580,6 +4581,7 @@ async fn an_sv2_miner_under_a_high_pool_difficulty_is_measured_on_its_own_target
         "the withheld share marks the rental live"
     );
     assert_eq!(o.delivered_work, 0.0, "and bills nothing");
+    assert!(orders.is_owed(&order.id), "but the pool owes for it");
 }
 
 /// Read SV1 lines until `pred` matches one, returning it.
@@ -4770,6 +4772,7 @@ async fn an_sv1_miner_under_a_high_pool_difficulty_is_measured_on_its_own_target
         "the withheld share marks the rental live"
     );
     assert_eq!(o.delivered_work, 0.0, "and bills nothing");
+    assert!(orders.is_owed(&order.id), "but the pool owes for it");
 }
 
 #[tokio::test]
@@ -5996,14 +5999,46 @@ async fn worthless_shares_do_not_raise_the_bill_for_a_later_one() {
     assert_eq!(booked(&orders, &order.id).await, (1, 1000.0));
 }
 
-#[tokio::test]
-async fn shares_an_ack_leaves_out_count_as_rejected() {
-    // The pool settles every share and says it accepted none of them.
+/// A rental on a pool that settles every share and accepts none, for a rig that
+/// submits 400 of them: whether the rental ends. The network's target is met by
+/// every other hash and a block always goes to the pool, so many of the shares
+/// are proven; with `junk`, on a job the pool never sent, none is.
+async fn ends_when_nothing_is_accepted(junk: bool) -> bool {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pool = ext_target(&listener.local_addr().unwrap().to_string(), "acct");
     tokio::spawn(async move {
         let (mut read, mut write) = accept_sv2_setup(&listener).await;
-        answer_open(&mut read, &mut write, 7).await;
+        let open = loop {
+            if let Some(open) = parse_miner_open(&mut read_one(&mut read).await.unwrap()) {
+                break open;
+            }
+        };
+        let info = ChannelInfo {
+            request_id: open.spec.request_id(),
+            up_channel_id: 7,
+            extranonce_prefix: vec![0xAA; 8],
+            target: diff1_target(),
+            extranonce_size: 8,
+            group_channel_id: 0,
+        };
+        let ok = open_success_downstream(&open.spec, 7, 0, &info).unwrap();
+        write.write_frame(ok).await.unwrap();
+        let [mut job, _] = initial_job_frames(7, 1);
+        let mut job = parse_new_extended_job(&mut job).unwrap();
+        let (prefix, suffix) = legacy_cb_reserving(16);
+        job.coinbase_tx_prefix = prefix.try_into().unwrap();
+        job.coinbase_tx_suffix = suffix.try_into().unwrap();
+        let job = AnyMessageOwned::Mining(MiningOwned::NewExtendedMiningJob(job));
+        write.write_frame(wire::frame_from(job)).await.unwrap();
+        let prev = SetNewPrevHashOwned {
+            channel_id: 7,
+            job_id: 1,
+            prev_hash: U256Owned::from([0x11u8; 32]),
+            ntime_start: 1,
+            nbits: 0x207f_ffff,
+        };
+        let prev = AnyMessageOwned::Mining(MiningOwned::SetNewPrevHash(prev));
+        write.write_frame(wire::frame_from(prev)).await.unwrap();
         while let Ok(mut f) = read_one(&mut read).await {
             let mt = wire::msg_type(&f);
             if let Ok(Mining::SubmitSharesExtended(s)) = Mining::try_from((mt, f.payload())) {
@@ -6025,12 +6060,94 @@ async fn shares_an_ack_leaves_out_count_as_rejected() {
     let addr = spawn_sv2_proxy(ctx).await;
     let mut miner = MockMiner::connect(addr).await.unwrap();
     miner.setup().await.unwrap();
-    let (cid, _) = miner.open(RIG, 1).await.unwrap();
-    for seq in 0..crate::orders::FIRST_ANSWERS as u32 {
-        miner.submit(cid, seq).await.unwrap();
+    // A device of 1 H/s, so the miner target is as easy as they come.
+    let spec = OpenSpec::Extended {
+        request_id: 1,
+        nominal_hash_rate: 1.0,
+        max_target: vec![0xff; 32],
+        min_extranonce_size: 8,
+    };
+    let open = open_channel_upstream(&spec, RIG, 1).unwrap();
+    miner.write.write_frame(open).await.unwrap();
+    let opened = mining::MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS;
+    let channel_id = miner
+        .await_open_success(opened)
+        .await
+        .unwrap()
+        .up_channel_id;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for nonce in 0..400 {
+        let share = SubmitSharesExtendedOwned {
+            channel_id,
+            sequence_number: nonce,
+            job_id: if junk { 99 } else { 1 },
+            nonce,
+            ntime: 1,
+            version: 0x2000_0000,
+            extranonce: B032Owned::try_from(vec![0u8; 8]).unwrap(),
+        };
+        let share = AnyMessageOwned::Mining(MiningOwned::SubmitSharesExtended(share));
+        miner
+            .write
+            .write_frame(wire::frame_from(share))
+            .await
+            .unwrap();
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     orders.flush().await;
-    let ended = orders.take_finished(crate::orders::now_ms()).await;
-    assert_eq!(ended.len(), 1);
+    !orders
+        .take_finished(crate::orders::now_ms())
+        .await
+        .is_empty()
+}
+
+#[tokio::test]
+async fn shares_an_ack_leaves_out_count_as_rejected() {
+    assert!(ends_when_nothing_is_accepted(false).await);
+}
+
+#[tokio::test]
+async fn rejected_junk_does_not_end_a_rental() {
+    // Anyone who knows the worker's name can send it.
+    assert!(!ends_when_nothing_is_accepted(true).await);
+}
+
+#[tokio::test]
+async fn an_sv2_connection_that_opens_no_channel_is_closed() {
+    let addr = spawn_sv2_proxy(sv2_ctx().await).await;
+    let mut miner = MockMiner::connect(addr).await.unwrap();
+    miner.setup().await.unwrap();
+    await_closed(&mut miner).await;
+}
+
+#[tokio::test]
+async fn an_unregistered_sv2_miner_is_told_and_leaves_no_trace() {
+    let ctx = sv2_ctx().await;
+    let rigs = ctx.sv2_rigs.clone();
+    let addr = spawn_sv2_proxy(ctx).await;
+    let mut miner = MockMiner::connect(addr).await.unwrap();
+    miner.setup().await.unwrap();
+    miner.send_open("bc1qNOBODY.rig1", 5).await.unwrap();
+    let refused = miner.read_until_cid(mining::MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR);
+    let refused = tokio::time::timeout(Duration::from_secs(2), refused).await;
+    assert_eq!(refused.expect("no answer").unwrap(), 5);
+    assert_eq!(rigs.gate_count().await, 0);
+}
+
+#[tokio::test]
+async fn a_new_block_without_clean_jobs_reaches_an_sv2_miner() {
+    use crate::probe::tests::{sv1_pool, Sv1Pool};
+    let ctx = sv2_ctx().await;
+    register_rig(&ctx.sellers, RIG, sv1_pool(Sv1Pool::QuietBlock).await).await;
+    let addr = spawn_sv2_proxy(ctx).await;
+    let mut miner = MockMiner::connect(addr).await.unwrap();
+    miner.setup().await.unwrap();
+    miner.open(RIG, 1).await.unwrap();
+    let mut prev_hashes = Vec::new();
+    while prev_hashes.len() < 2 {
+        let f = tokio::time::timeout(Duration::from_secs(3), read_one(&mut miner.read));
+        let mut f = f.await.expect("no second prev-hash").unwrap();
+        prev_hashes.extend(parse_set_new_prev_hash(&mut f).map(|p| p.prev_hash));
+    }
+    assert_ne!(prev_hashes[0], prev_hashes[1]);
 }

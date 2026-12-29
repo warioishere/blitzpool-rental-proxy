@@ -7,7 +7,8 @@
 //!   GET  /api/sessions                      list live miners + status
 //!   GET  /api/sessions/{worker}             one session
 //!
-//!   GET|PUT|DELETE /api/sellers[/{worker}]   rig registration + listing
+//!   GET  /api/sellers                        list rigs
+//!   PUT|DELETE /api/sellers/{worker}         register, remove a rig
 //!   POST /api/sellers/{worker}/rentable      list/unlist a rig
 //!   GET  /api/sellers/{worker}/history       hashrate + rental history
 //!   GET|POST|DELETE /api/orders[/{id}]       rentals
@@ -30,12 +31,12 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio::net::TcpListener;
-use tracing::info;
 
 use crate::chain::Electrum;
 use crate::hashrate::HashrateStore;
 use crate::orders::{now_ms, OrderStatus, OrderStore};
 use crate::probe::{probe_pools, PoolRefusal};
+use crate::proto::sv2::keys::parse_authority;
 use crate::proto::sv2::relay::Sv2RigRegistry;
 use crate::registry::Registry;
 use crate::session::UpstreamTarget;
@@ -146,9 +147,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-pub async fn serve(addr: String, state: AppState) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(&addr).await?;
-    info!(%addr, "HTTP API listening");
+pub async fn serve(listener: TcpListener, state: AppState) -> anyhow::Result<()> {
     axum::serve(listener, router(state)).await?;
     Ok(())
 }
@@ -179,6 +178,14 @@ async fn rented_guard(s: &AppState, worker: &str) -> Result<(), ApiError> {
 /// [`crate::session::normalize_pool_url`] as an API rejection.
 fn pool_url(raw: &str) -> Result<String, ApiError> {
     crate::session::normalize_pool_url(raw).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+/// A pool's SV2 authority key as sent by the caller, empty meaning none. One that
+/// is no key fails every connect, long after the caller could still see why.
+fn authority(raw: Option<String>) -> Result<Option<String>, ApiError> {
+    let key = raw.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    parse_authority(&key).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(key)
 }
 
 async fn health() -> Json<Value> {
@@ -234,13 +241,9 @@ async fn get_seller_history(
         .map_err(db_error)?
         .into_iter()
         .filter_map(|o| {
-            // Band end: now for a live rental; the exact end for one that ended
-            // after the migration; else best-effort (deadline, then start).
             let end = match &o.status {
                 OrderStatus::Active => now,
-                _ if o.ended_ms > 0 => o.ended_ms,
-                _ if o.until_ms > 0 => o.until_ms,
-                _ => o.created_ms,
+                OrderStatus::Ended | OrderStatus::Cancelled => o.ended_ms,
             };
             if end < since {
                 return None; // finished before the visible window
@@ -323,7 +326,7 @@ async fn list_sellers(
     let now = now_ms();
     let rented: HashSet<String> = s
         .orders
-        .list()
+        .list_active()
         .await
         .map_err(db_error)?
         .into_iter()
@@ -384,7 +387,7 @@ async fn set_seller(
         url: pool_url(&req.url)?,
         user: req.user,
         password: req.pass,
-        authority_pubkey: req.authority,
+        authority_pubkey: authority(req.authority)?,
     };
     let rig = crate::store::Rig {
         default_pool: target.clone(),
@@ -438,13 +441,24 @@ async fn delete_seller(
 ) -> Result<Json<Value>, ApiError> {
     rented_guard(&s, &worker).await?;
     let removed = s.sellers.remove(&worker).await.map_err(db_error)?;
-    Ok(Json(json!({"ok": true, "removed": removed})))
+    // Its miners are refused when they come back; left connected, they would
+    // go on being served as if the rig were still there.
+    let reconnected = s.registry.force_reconnect_all(&worker).await;
+    Ok(Json(
+        json!({"ok": true, "removed": removed, "reconnected": reconnected}),
+    ))
 }
 
 /// Serialize an order plus its computed billing fields (measured cost so far +
-/// remaining prepaid budget).
+/// remaining prepaid budget), without the pool passwords: the caller set them
+/// and has no use for them.
 fn order_json(o: &crate::orders::Order) -> Value {
     let mut v = serde_json::to_value(o).unwrap_or_else(|_| json!({}));
+    for pool in ["target", "fallback"] {
+        if let Some(pool) = v[pool].as_object_mut() {
+            pool.remove("password");
+        }
+    }
     v["cost"] = json!(o.cost());
     v["budget_remaining"] = json!(o.budget_remaining());
     v
@@ -496,7 +510,7 @@ impl PoolsReq {
             url: pool_url(&self.url)?,
             user: self.user,
             password: self.pass,
-            authority_pubkey: self.authority,
+            authority_pubkey: authority(self.authority)?,
         };
         let fallback = if self.fallback_url.trim().is_empty() {
             None
@@ -505,7 +519,7 @@ impl PoolsReq {
                 url: pool_url(&self.fallback_url)?,
                 user: self.fallback_user,
                 password: self.fallback_pass,
-                authority_pubkey: self.fallback_authority,
+                authority_pubkey: authority(self.fallback_authority)?,
             })
         };
         Ok((primary, fallback))
@@ -957,6 +971,46 @@ mod tests {
             let resp = app.clone().oneshot(req).await.unwrap();
             assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{what}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_pool_key_that_is_none_is_refused() {
+        let (app, orders) = app_with_orders().await;
+        let order = orders
+            .create("bc1qA.rig1".into(), buyer_target(), None, 0, 2.0, 9.0)
+            .await
+            .unwrap();
+        let body = r#"{"url":"p:3333","user":"b","authority":"nokey"}"#;
+        let rig = Request::put("/api/sellers/bc1qB.rig1")
+            .header("content-type", "application/json")
+            .header("authorization", BEARER)
+            .body(Body::from(body))
+            .unwrap();
+        for req in [rig, put_pools(&order.id, body.to_string())] {
+            let what = req.uri().to_string();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn orders_are_listed_without_their_pool_passwords() {
+        let (app, orders) = app_with_orders().await;
+        let secret = UpstreamTarget {
+            password: "hunter2".into(),
+            ..buyer_target()
+        };
+        orders
+            .create("w".into(), secret.clone(), Some(secret), 0, 2.0, 9.0)
+            .await
+            .unwrap();
+        let req = Request::get("/api/orders")
+            .header("authorization", BEARER)
+            .body(Body::empty())
+            .unwrap();
+        let v = body_json(app.oneshot(req).await.unwrap()).await;
+        assert_eq!(v["orders"][0]["fallback"]["user"], "b");
+        assert!(!v.to_string().contains("hunter2"));
     }
 
     #[tokio::test]

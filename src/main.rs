@@ -22,8 +22,10 @@ mod registry;
 mod session;
 mod share_gate;
 mod store;
+mod underpaid;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use tokio::net::TcpListener;
@@ -41,7 +43,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let cfg = config::Config::from_env();
+    let cfg = config::Config::from_env()?;
+    let keys = proto::sv2::keys::NoiseKeys::from_env_or_generate()?;
     info!(listen = %cfg.listen, "stratum-rental-proxy starting");
 
     // Register-only: only workers with a registered rig (or an active rental)
@@ -78,10 +81,10 @@ async fn main() -> anyhow::Result<()> {
     let hashrate = hashrate::HashrateStore::new(pool.clone());
 
     // Auto-revert expired rentals.
-    orders::spawn_expiry(orders.clone(), registry.clone());
+    let expiry = orders::spawn_expiry(orders.clone(), registry.clone());
 
     // Sample each rig's delivered hashrate into 10-min slots (marketplace chart).
-    hashrate::spawn_sampler(registry.clone(), sellers.clone(), hashrate.clone());
+    let sampler = hashrate::spawn_sampler(registry.clone(), sellers.clone(), hashrate.clone());
 
     // HTTP control API — the proxy is fully steerable here; the web UI calls it.
     // Every endpoint except /api/health requires this bearer token; unset means
@@ -97,15 +100,20 @@ async fn main() -> anyhow::Result<()> {
     }
     let sv2_rigs: Arc<proto::sv2::relay::Sv2RigRegistry> = Default::default();
     // Move rentals on their fallback pool back once their primary works again.
-    failback::spawn_failback(
+    let failback = failback::spawn_failback(
         orders.clone(),
         registry.clone(),
         sv2_rigs.clone(),
         chain.clone(),
     );
     let api_addr = std::env::var("RENTAL_PROXY_API").unwrap_or_else(|_| "127.0.0.1:8080".into());
-    {
-        let state = api::AppState {
+    let api_listener = TcpListener::bind(&api_addr)
+        .await
+        .with_context(|| format!("bind HTTP API {api_addr}"))?;
+    info!(addr = %api_addr, "HTTP API listening");
+    let api = tokio::spawn(api::serve(
+        api_listener,
+        api::AppState {
             registry: registry.clone(),
             sellers: sellers.clone(),
             orders: orders.clone(),
@@ -113,13 +121,8 @@ async fn main() -> anyhow::Result<()> {
             api_token: api_token.clone(),
             chain,
             sv2_rigs: sv2_rigs.clone(),
-        };
-        tokio::spawn(async move {
-            if let Err(e) = api::serve(api_addr, state).await {
-                warn!(error = %e, "HTTP API stopped");
-            }
-        });
-    }
+        },
+    ));
 
     let listener = TcpListener::bind(&cfg.listen)
         .await
@@ -135,17 +138,30 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let mut terminate = signal(SignalKind::terminate())?;
-    tokio::select! {
-        res = accept_loop(listener, ctx) => res?,
-        _ = terminate.recv() => {}
-        res = tokio::signal::ctrl_c() => res?,
-    }
+    // None of the tasks ends by itself. Without one of them rentals would go on
+    // unbilled, unending or out of reach, so the process stops and is restarted.
+    let stopped = tokio::select! {
+        () = accept_loop(listener, ctx, keys) => "the accept loop",
+        res = api => {
+            warn!(?res, "HTTP API stopped");
+            "the HTTP API"
+        }
+        _ = expiry => "the expiry task",
+        _ = sampler => "the hashrate sampler",
+        _ = failback => "the failback task",
+        _ = terminate.recv() => "",
+        res = tokio::signal::ctrl_c() => {
+            res?;
+            ""
+        }
+    };
     // Accepted work is written every few seconds; a restart must not cost the
     // sellers what came in since.
     anyhow::ensure!(
         booked.flush().await,
         "stopped with accepted work that could not be booked"
     );
+    anyhow::ensure!(stopped.is_empty(), "{stopped} ended");
     info!("stopped; accepted work is booked");
     Ok(())
 }
@@ -153,14 +169,15 @@ async fn main() -> anyhow::Result<()> {
 /// Accept seller miners on the one port and tell SV1 from SV2 per connection.
 /// The first byte is peeked (not consumed) and routed to the matching relay,
 /// which then reads the full stream from the start.
-async fn accept_loop(listener: TcpListener, ctx: ProxyContext) -> anyhow::Result<()> {
+async fn accept_loop(listener: TcpListener, ctx: ProxyContext, keys: proto::sv2::keys::NoiseKeys) {
     info!("listening for seller miners (SV1 and SV2 on one port)");
-    let keys = proto::sv2::keys::NoiseKeys::from_env_or_generate();
     loop {
         let (sock, peer) = match listener.accept().await {
             Ok(v) => v,
             Err(e) => {
+                // Out of file descriptors, most likely: that takes a moment.
                 warn!(error = %e, "accept failed");
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
         };
@@ -168,12 +185,17 @@ async fn accept_loop(listener: TcpListener, ctx: ProxyContext) -> anyhow::Result
         let ctx = ctx.clone();
         tokio::spawn(async move {
             let peer = peer.to_string();
+            if let Err(e) = proto::prepare(&sock) {
+                warn!(%peer, error = %e, "setting up the connection failed");
+                return;
+            }
             // Peek one byte to classify; if the peer never sends, drop quietly.
             let mut first = [0u8; 1];
-            match sock.peek(&mut first).await {
-                Ok(0) => return,
-                Ok(_) => {}
-                Err(e) => {
+            let peek = tokio::time::timeout(proto::MINER_LOGIN_TIMEOUT, sock.peek(&mut first));
+            match peek.await {
+                Ok(Ok(1..)) => {}
+                Ok(Ok(0)) | Err(_) => return,
+                Ok(Err(e)) => {
                     warn!(%peer, error = %e, "protocol peek failed");
                     return;
                 }

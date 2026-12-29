@@ -138,7 +138,7 @@ impl Failback {
         chain: Option<&Electrum>,
     ) -> Round {
         let mut on_fallback = Vec::new();
-        let Ok(all) = orders.list().await else {
+        let Ok(all) = orders.list_active().await else {
             return Round::default();
         };
         for order in all {
