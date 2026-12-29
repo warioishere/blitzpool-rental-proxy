@@ -2230,6 +2230,13 @@ pub(crate) mod sv2_translate_tests {
                 let reply = RpcMessage::response(id, result).to_line();
                 w.write_all(reply.as_bytes()).await.unwrap();
             }
+            let c1 = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff1003333333";
+            let c2 = "ffffffff0100f2052a010000000000000000";
+            let job = json!({"id": null, "method": "mining.notify", "params": [
+                "1", "00".repeat(32), c1, c2, [], "20000000", "1702f4d5", "65000000", true
+            ]});
+            w.write_all(format!("{job}\n").as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
             drop(listener);
         });
         let (ctx, _) = sv1_proxy_state().await;

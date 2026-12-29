@@ -2080,7 +2080,8 @@ async fn mine_and_submit_one(
     let mut nonce = None;
     for n in 0u32..5_000_000 {
         header[noff..noff + 4].copy_from_slice(&n.to_le_bytes());
-        if le_leq(&sha256d::Hash::hash(&header).to_byte_array(), &target) {
+        let hash = sha256d::Hash::hash(&header).to_byte_array();
+        if le_leq(&hash, &target) && (nbits != EASY_BITS || solves_easy(&hash)) {
             nonce = Some(n);
             break;
         }
@@ -2110,7 +2111,7 @@ async fn mine_and_submit_one(
 /// coinbase (`coinb1 + extranonce1 + extranonce2 + coinb2`), the merkle root,
 /// and the 80-byte header, and accepts only if SHA256d ≤ the share target.
 async fn validating_sv1_pool(listener: TcpListener, accepted: mpsc::UnboundedSender<bool>) {
-    validating_sv1_pool_at(listener, accepted, 1e-9).await
+    validating_sv1_pool_at(listener, accepted, 1e-9, HARD_BITS).await
 }
 
 /// [`validating_sv1_pool`] at share difficulty `difficulty`. At 1.0 no CPU
@@ -2120,6 +2121,7 @@ async fn validating_sv1_pool_at(
     listener: TcpListener,
     accepted: mpsc::UnboundedSender<bool>,
     difficulty: f64,
+    nbits: u32,
 ) {
     use stratum_core::bitcoin::hashes::{sha256d, Hash};
     use stratum_core::channels_sv2::merkle_root::merkle_root_from_path;
@@ -2127,9 +2129,6 @@ async fn validating_sv1_pool_at(
 
     const MASK: u32 = 0x1fff_e000;
     const VERSION: u32 = 0x2000_0000;
-    // Network difficulty 1: no test share solves a block, so the proxy
-    // judges each one by the share targets alone.
-    const NBITS: u32 = 0x1d00_ffff;
     const NTIME: u32 = 0x6500_0000;
     let en1: Vec<u8> = vec![0xaa, 0xbb, 0xcc, 0xdd];
     let (coinb1, coinb2) = legacy_cb_reserving(en1.len() + 8);
@@ -2174,7 +2173,7 @@ async fn validating_sv1_pool_at(
                         let _ = w.write_all(format!("{sd}\n").as_bytes()).await;
                         let notify = json!({"id": Value::Null, "method": "mining.notify", "params": [
                             "j1", pv_str, hex_string(&coinb1), hex_string(&coinb2), [],
-                            format!("{VERSION:08x}"), format!("{NBITS:08x}"), format!("{NTIME:08x}"), true
+                            format!("{VERSION:08x}"), format!("{nbits:08x}"), format!("{NTIME:08x}"), true
                         ]});
                         let _ = w.write_all(format!("{notify}\n").as_bytes()).await;
                     }
@@ -2234,9 +2233,11 @@ async fn validating_sv1_pool_at(
                                 header.extend_from_slice(&pv);
                                 header.extend_from_slice(&root);
                                 header.extend_from_slice(&ntime.to_le_bytes());
-                                header.extend_from_slice(&NBITS.to_le_bytes());
+                                header.extend_from_slice(&nbits.to_le_bytes());
                                 header.extend_from_slice(&nonce.to_le_bytes());
-                                le_leq(&sha256d::Hash::hash(&header).to_byte_array(), &share_target)
+                                let hash = sha256d::Hash::hash(&header).to_byte_array();
+                                le_leq(&hash, &share_target)
+                                    || (nbits == EASY_BITS && solves_easy(&hash))
                             }
                             None => false,
                         };
@@ -2249,6 +2250,18 @@ async fn validating_sv1_pool_at(
             }
         });
     }
+}
+
+/// Network difficulty 1: no test share solves a block, so the proxy judges each
+/// one by the share targets alone.
+const HARD_BITS: u32 = 0x1d00_ffff;
+
+/// A network target that one hash in 65536 meets. A share goes to the pool for
+/// that, whatever the pool's difficulty, so a test can find a real one.
+const EASY_BITS: u32 = 0x1f00_ffff;
+
+fn solves_easy(hash: &[u8; 32]) -> bool {
+    hash[30..] == [0, 0]
 }
 
 fn hex_string(b: &[u8]) -> String {
@@ -2391,7 +2404,8 @@ async fn mine_standard_and_submit_one(
     let mut nonce = None;
     for n in 0u32..5_000_000 {
         header[noff..noff + 4].copy_from_slice(&n.to_le_bytes());
-        if le_leq(&sha256d::Hash::hash(&header).to_byte_array(), &target) {
+        let hash = sha256d::Hash::hash(&header).to_byte_array();
+        if le_leq(&hash, &target) && (nbits != EASY_BITS || solves_easy(&hash)) {
             nonce = Some(n);
             break;
         }
@@ -3201,7 +3215,7 @@ async fn an_sv2_miner_under_a_high_pool_difficulty_is_measured_on_its_own_target
     let sv1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sv1_addr = sv1.local_addr().unwrap();
     let (acc_tx, mut acc_rx) = mpsc::unbounded_channel::<bool>();
-    tokio::spawn(validating_sv1_pool_at(sv1, acc_tx, 1.0));
+    tokio::spawn(validating_sv1_pool_at(sv1, acc_tx, 1.0, HARD_BITS));
 
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy.local_addr().unwrap();
@@ -3333,7 +3347,7 @@ async fn an_sv1_miner_under_a_high_pool_difficulty_is_measured_on_its_own_target
     let pool = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pool_addr = pool.local_addr().unwrap();
     let (acc_tx, mut acc_rx) = mpsc::unbounded_channel::<bool>();
-    tokio::spawn(validating_sv1_pool_at(pool, acc_tx, 1.0));
+    tokio::spawn(validating_sv1_pool_at(pool, acc_tx, 1.0, HARD_BITS));
 
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy.local_addr().unwrap();
@@ -4118,6 +4132,10 @@ async fn shares_sent_while_the_pool_is_gone_are_not_counted_as_submitted() {
     tokio::spawn(async move {
         let (mut read, mut write) = accept_sv2_setup(&listener).await;
         answer_open(&mut read, &mut write, 7).await;
+        for f in initial_job_frames(7, 1) {
+            write.write_frame(f).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
         drop(listener);
         gone_tx.send(()).unwrap();
     });
@@ -5303,17 +5321,11 @@ async fn a_miner_does_not_join_a_rig_whose_miners_were_sent_away() {
     assert!(old.inner.lock().await.retired);
 }
 
-#[tokio::test]
-async fn an_sv1_miners_share_is_valid_at_its_sv1_pool() {
+/// An SV1 miner of [`RIG`] that finds a real share, by what it was told alone,
+/// and sends it. The pool's answer.
+async fn mine_sv1_and_submit_one(ctx: ProxyContext) -> Value {
     use stratum_core::bitcoin::hashes::{sha256d, Hash};
     use stratum_core::channels_sv2::merkle_root::merkle_root_from_path;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let pool = ext_target(&listener.local_addr().unwrap().to_string(), "acct");
-    let (tx, mut accepted) = mpsc::unbounded_channel();
-    tokio::spawn(validating_sv1_pool(listener, tx));
-    let ctx = sv2_ctx().await;
-    let registry = ctx.registry.clone();
-    register_rig(&ctx.sellers, RIG, pool).await;
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = proxy.local_addr().unwrap();
     tokio::spawn(async move {
@@ -5330,7 +5342,6 @@ async fn an_sv1_miners_share_is_valid_at_its_sv1_pool() {
     let told = sv1_read_until(&mut lines, |v| v["id"] == json!(1)).await;
     let job = sv1_read_until(&mut lines, |v| v["method"] == json!("mining.notify")).await;
     let job = &job["params"];
-    // What the miner does with what it was told.
     let text = |v: &Value| v.as_str().unwrap().to_string();
     let size = told["result"][2].as_u64().unwrap() as usize;
     let extranonce2 = "5a".repeat(size);
@@ -5338,28 +5349,213 @@ async fn an_sv1_miners_share_is_valid_at_its_sv1_pool() {
     let (c1, c2) = (hex_bytes(&text(&job[2])), hex_bytes(&text(&job[3])));
     let root = merkle_root_from_path(&c1, &c2, &extranonce, &Vec::<Vec<u8>>::new()).unwrap();
     let field = |v: &Value| u32::from_str_radix(v.as_str().unwrap(), 16).unwrap();
+    // SV1 sends it with the bytes of each word reversed.
+    let mut prev_hash = hex_bytes(&text(&job[1]));
+    prev_hash.chunks_mut(4).for_each(<[u8]>::reverse);
     let target = translate::target_from_difficulty(1e-9).to_vec();
     let valid = |nonce: &u32| {
         let mut header = field(&job[5]).to_le_bytes().to_vec();
-        header.extend_from_slice(&[0x11; 32]);
+        header.extend_from_slice(&prev_hash);
         header.extend_from_slice(&root);
         for word in [field(&job[7]), field(&job[6]), *nonce] {
             header.extend_from_slice(&word.to_le_bytes());
         }
-        le_leq(&sha256d::Hash::hash(&header).to_byte_array(), &target)
+        let hash = sha256d::Hash::hash(&header).to_byte_array();
+        le_leq(&hash, &target) && (field(&job[6]) != EASY_BITS || solves_easy(&hash))
     };
     let nonce = (0..5_000_000).find(valid).expect("a share");
     let share = json!({"id": 3, "method": "mining.submit", "params": [
         RIG, job[0], extranonce2, job[7], format!("{nonce:08x}")
     ]});
     w.write_all(format!("{share}\n").as_bytes()).await.unwrap();
+    sv1_read_until(&mut lines, |v| v["id"] == json!(3)).await["result"].clone()
+}
+
+#[tokio::test]
+async fn an_sv1_miners_share_is_valid_at_its_sv1_pool() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool = ext_target(&listener.local_addr().unwrap().to_string(), "acct");
+    let (tx, mut accepted) = mpsc::unbounded_channel();
+    tokio::spawn(validating_sv1_pool(listener, tx));
+    let ctx = sv2_ctx().await;
+    let sellers = ctx.sellers.clone();
+    register_rig(&sellers, RIG, pool).await;
+    assert_eq!(mine_sv1_and_submit_one(ctx).await, json!(true));
     let accepted = tokio::time::timeout(Duration::from_secs(5), accepted.recv()).await;
     assert_eq!(accepted.expect("no share at the pool"), Some(true));
-    let answer = sv1_read_until(&mut lines, |v| v["id"] == json!(3)).await;
-    assert_eq!(answer["result"], json!(true));
-    // The proxy proved it as well.
-    let status = registry.aggregated_status(RIG).await.unwrap();
-    assert!(status.hashrate_hs > 0.0);
+}
+
+/// An SV2 pool at difficulty 1 that rebuilds the header of each share itself,
+/// and accepts what solves [`EASY_BITS`].
+async fn validating_sv2_pool() -> UpstreamTarget {
+    use stratum_core::bitcoin::hashes::{sha256d, Hash};
+    use stratum_core::channels_sv2::merkle_root::merkle_root_from_path;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool = ext_target(&listener.local_addr().unwrap().to_string(), "acct");
+    // Not the same in every byte, so that a wrong order shows.
+    let prev_hash: [u8; 32] = std::array::from_fn(|i| i as u8 + 1);
+    tokio::spawn(async move {
+        let (mut read, mut write) = accept_sv2_setup(&listener).await;
+        let open = loop {
+            if let Some(open) = parse_miner_open(&mut read_one(&mut read).await.unwrap()) {
+                break open;
+            }
+        };
+        let extended = open.spec.is_extended();
+        let prefix: Vec<u8> = (0xA0..if extended { 0xA8 } else { 0xB0 }).collect();
+        let info = ChannelInfo {
+            request_id: open.spec.request_id(),
+            up_channel_id: 7,
+            extranonce_prefix: prefix.clone(),
+            target: diff1_target(),
+            extranonce_size: if extended { 8 } else { 0 },
+            group_channel_id: 0,
+        };
+        let ok = open_success_downstream(&open.spec, 7, 0, &info).unwrap();
+        write.write_frame(ok).await.unwrap();
+        let (c1, c2) = legacy_cb_reserving(16);
+        let root = |rolled: &[u8]| {
+            let extranonce = [&prefix[..], rolled].concat();
+            merkle_root_from_path(&c1, &c2, &extranonce, &Vec::<Vec<u8>>::new()).unwrap()
+        };
+        let [job, _] = initial_job_frames(7, 1);
+        let job = match extended {
+            true => job,
+            false => {
+                let job = mining::NewMiningJobOwned {
+                    channel_id: 7,
+                    job_id: 1,
+                    ntime_start: Sv2OptionOwned::new(None),
+                    version: 0x2000_0000,
+                    merkle_root: root(&[]).into(),
+                };
+                wire::frame_from(AnyMessageOwned::Mining(MiningOwned::NewMiningJob(job)))
+            }
+        };
+        write.write_frame(job).await.unwrap();
+        let prev = SetNewPrevHashOwned {
+            channel_id: 7,
+            job_id: 1,
+            prev_hash: U256Owned::from(prev_hash),
+            ntime_start: 0x6500_0000,
+            nbits: EASY_BITS,
+        };
+        let prev = AnyMessageOwned::Mining(MiningOwned::SetNewPrevHash(prev));
+        write.write_frame(wire::frame_from(prev)).await.unwrap();
+        while let Ok(mut f) = read_one(&mut read).await {
+            let mt = wire::msg_type(&f);
+            let (seq, version, ntime, nonce, root) = match Mining::try_from((mt, f.payload())) {
+                Ok(Mining::SubmitSharesExtended(s)) => {
+                    let root = root(s.extranonce.as_bytes());
+                    (s.sequence_number, s.version, s.ntime, s.nonce, root)
+                }
+                Ok(Mining::SubmitSharesStandard(s)) => {
+                    (s.sequence_number, s.version, s.ntime, s.nonce, root(&[]))
+                }
+                _ => continue,
+            };
+            let mut header = version.to_le_bytes().to_vec();
+            header.extend(prev_hash);
+            header.extend(root);
+            for word in [ntime, EASY_BITS, nonce] {
+                header.extend(word.to_le_bytes());
+            }
+            let valid = solves_easy(&sha256d::Hash::hash(&header).to_byte_array());
+            let ok = SubmitSharesSuccess {
+                channel_id: 7,
+                last_sequence_number: seq,
+                new_submits_accepted_count: valid as u32,
+                new_shares_sum: 0,
+            };
+            let ok = AnyMessageOwned::Mining(MiningOwned::SubmitSharesSuccess(ok));
+            write.write_frame(wire::frame_from(ok)).await.unwrap();
+        }
+    });
+    pool
+}
+
+#[tokio::test]
+async fn a_really_mined_share_is_billed_whatever_miner_and_pool_speak() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Speaks {
+        Sv1,
+        Extended,
+        Standard,
+    }
+    let one = |miner: Speaks, sv2_pool: bool| async move {
+        let pool = if sv2_pool {
+            validating_sv2_pool().await
+        } else {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let pool = ext_target(&listener.local_addr().unwrap().to_string(), "acct");
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let _open = rx;
+                validating_sv1_pool_at(listener, tx, 1.0, EASY_BITS).await
+            });
+            pool
+        };
+        let ctx = sv2_ctx().await;
+        let orders = ctx.orders.clone();
+        let order = orders.create(RIG.into(), pool, None, 0, 1.0, 0.0);
+        let order = order.await.unwrap();
+        let _miner = if miner == Speaks::Sv1 {
+            mine_sv1_and_submit_one(ctx).await;
+            None
+        } else {
+            let addr = spawn_sv2_proxy(ctx).await;
+            let mut m = MockMiner::connect(addr).await.unwrap();
+            m.setup().await.unwrap();
+            let (request_id, nominal_hash_rate, max_target) = (1, 1.0, vec![0xff; 32]);
+            let extended = miner == Speaks::Extended;
+            let (spec, answer) = if extended {
+                let spec = OpenSpec::Extended {
+                    request_id,
+                    nominal_hash_rate,
+                    max_target,
+                    min_extranonce_size: 8,
+                };
+                let answer = mining::MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS;
+                (spec, answer)
+            } else {
+                let spec = OpenSpec::Standard {
+                    request_id,
+                    nominal_hash_rate,
+                    max_target,
+                };
+                let answer = mining::MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL_SUCCESS;
+                (spec, answer)
+            };
+            let open = open_channel_upstream(&spec, RIG, 1).unwrap();
+            m.write.write_frame(open).await.unwrap();
+            let info = m.await_open_success(answer).await.unwrap();
+            m.open_target = Some(info.target.clone());
+            let cid = info.up_channel_id;
+            let sent = match extended {
+                true => mine_and_submit_one(&mut m, cid, info.extranonce_prefix).await,
+                false => mine_standard_and_submit_one(&mut m, cid).await,
+            };
+            sent.unwrap();
+            Some(m)
+        };
+        // The others mine on the same thread.
+        let mut bill = booked(&orders, &order.id).await;
+        for _ in 0..20 {
+            if bill.0 > 0 {
+                break;
+            }
+            bill = booked(&orders, &order.id).await;
+        }
+        assert_eq!(bill, (1, 1.0), "{miner:?}, SV2 pool: {sv2_pool}");
+    };
+    tokio::join!(
+        one(Speaks::Sv1, false),
+        one(Speaks::Extended, false),
+        one(Speaks::Standard, false),
+        one(Speaks::Sv1, true),
+        one(Speaks::Extended, true),
+        one(Speaks::Standard, true),
+    );
 }
 
 #[tokio::test]
@@ -5541,9 +5737,15 @@ async fn an_sv1_miner_is_billed_at_the_target_its_sv2_pool_eased_to() {
             write.write_frame(f).await.unwrap();
         }
         write.write_frame(at(1000.0)).await.unwrap();
+        let mut shares = 0;
         while let Ok(mut f) = read_one(&mut read).await {
             let mt = wire::msg_type(&f);
             if let Ok(Mining::SubmitSharesExtended(s)) = Mining::try_from((mt, f.payload())) {
+                shares += 1;
+                if shares < 2 {
+                    continue;
+                }
+                // It leaves one of the two out.
                 let ok = SubmitSharesSuccess {
                     channel_id: 7,
                     last_sequence_number: s.sequence_number,
@@ -5575,8 +5777,10 @@ async fn an_sv1_miner_is_billed_at_the_target_its_sv2_pool_eased_to() {
     sv1_read_until(&mut lines, |v| v["method"] == json!("mining.notify")).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let share = json!([RIG, "1", "00000000", "65000000", "600d600d"]);
-    let share = json!({"id": 9, "method": "mining.submit", "params": share});
-    w.write_all(format!("{share}\n").as_bytes()).await.unwrap();
+    for id in [8, 9] {
+        let share = json!({"id": id, "method": "mining.submit", "params": share});
+        w.write_all(format!("{share}\n").as_bytes()).await.unwrap();
+    }
     sv1_read_until(&mut lines, |v| v["id"] == json!(9)).await;
     assert_eq!(booked(&orders, &order.id).await, (1, 1000.0));
 }

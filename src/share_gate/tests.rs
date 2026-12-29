@@ -885,3 +885,12 @@ fn a_device_that_hides_its_easy_shares_shows_what_it_really_mines() {
     }
     assert!(g.work(measured) > 60.0 * measured);
 }
+
+#[test]
+fn a_share_found_before_a_raise_counts_at_the_target_of_its_job() {
+    let mut g = gate();
+    let n = nonce_where(|h| le_leq(h, &down()) && !le_leq(h, &up()));
+    g.force_downstream(Target::from_le_bytes(up()));
+    let measured = g.check_extended(&share(1, n)).measured();
+    assert_eq!(measured, Some(diff(down())));
+}
