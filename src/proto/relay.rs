@@ -363,8 +363,8 @@ impl Session {
                     let rental = crate::session::live_rental(&i.routing, i.upstream_alive);
                     i.delivery.measured(d, rental, &self.orders);
                     if let Some(order_id) = rental {
-                        let work = i.gate.work(d);
-                        self.orders.note_proven(order_id, work, billed);
+                        let found = i.gate.found();
+                        self.orders.note_proven(order_id, d, found, billed);
                     }
                 }
                 if let Verdict::Withhold { .. } = verdict {
@@ -1526,8 +1526,7 @@ pub(crate) mod sv2_translate_tests {
         }
     }
 
-    /// A proxy context whose SV1 handshake runs against `bootstrap`, plus the
-    /// control API over the same state.
+    /// A proxy context, plus the control API over the same state.
     async fn sv1_proxy_state() -> (ProxyContext, axum::Router) {
         let db = crate::db::test_pool().await;
         let ctx = ProxyContext {
@@ -1713,8 +1712,6 @@ pub(crate) mod sv2_translate_tests {
             .unwrap();
         let registry = ctx.registry.clone();
         let proxy_addr = spawn_sv1_proxy(ctx).await;
-        // An address of its own: a hint left by another test's miner would
-        // send this one's handshake elsewhere.
         let mut miner = MockSv1Miner::connect(proxy_addr).await;
         login_sv1(&mut miner, worker).await;
         await_sv1_closed(&mut miner).await;
@@ -2581,7 +2578,7 @@ pub(crate) mod sv2_translate_tests {
 
     #[tokio::test]
     async fn sv1_miner_rented_onto_sv2_pool_translates_end_to_end() {
-        // SV1 bootstrap pool (also the rig's idle pool) for the handshake.
+        // The rig's idle pool.
         let boot = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let boot_addr = boot.local_addr().unwrap();
         tokio::spawn(mock_sv1_pool(

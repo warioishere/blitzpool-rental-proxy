@@ -64,8 +64,11 @@ An SV1 miner asks for its extranonce before it names its worker, and only the
 worker tells which pool it goes to. The proxy therefore gives every SV1 miner an
 extranonce of its own (1 byte, plus 4 for the miner to roll) and carries the
 pool's in the coinbase of each job. A pool must leave its miners at least 5 bytes
-of extranonce2 to serve an SV1 miner; that is checked when a rig is registered and
-by the pool probe.
+of extranonce2 to serve an SV1 miner; that is checked when a rig is registered,
+unless only SV2 miners are connected for it, and by the pool probe.
+
+A connection serves one worker. The SRI translator names a worker per miner unless
+it runs with `aggregate_channels = true`; without it, only its first miner is served.
 
 ## Build
 

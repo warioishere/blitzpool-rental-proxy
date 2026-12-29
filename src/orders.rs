@@ -149,6 +149,10 @@ impl Stretch {
         self.last = Some(now);
     }
 }
+/// How many shares the proxy looks back on to see what a rig really mines, and
+/// how many it needs.
+const FOUND_WINDOW: usize = 32;
+const FOUND_LEAST: usize = 8;
 /// How long after a primary failed its rental the fallback is tried first.
 /// Shorter than the failback takes to find the primary working.
 const FAILED_POOL: Duration = Duration::from_secs(60);
@@ -181,6 +185,8 @@ struct PoolHealth {
     left: u32,
     leaving: Stretch,
     left_because: &'static str,
+    /// The difficulties that the hashes of the last proven shares met.
+    found: VecDeque<f64>,
     /// What the pool paid against the work the rig proved, and how long it has
     /// been too little.
     books: Underpaid,
@@ -281,6 +287,25 @@ impl PoolHealth {
         }
     }
 
+    /// The work behind a share measured at `measured` whose hash met `found`. Chips
+    /// keep shares to themselves that are easier than they report: on a target
+    /// easier than that, each one that does arrive took more work than the target
+    /// says. The easiest of the last ones shows it, as out of n it lies 1/n above
+    /// the difficulty that was really mined. Kept for the order, as a pool can
+    /// make its miners start over whenever it likes.
+    fn work(&mut self, measured: f64, found: f64) -> f64 {
+        if self.found.len() == FOUND_WINDOW {
+            self.found.pop_front();
+        }
+        self.found.push_back(found);
+        let n = self.found.len();
+        if n < FOUND_LEAST {
+            return measured;
+        }
+        let easiest = self.found.iter().copied().fold(f64::INFINITY, f64::min);
+        measured.max(easiest * n as f64 / (n + 1) as f64)
+    }
+
     /// The proxy did not send a share on, as it could not prove its work.
     fn refused(&mut self, now: i64) {
         self.refused += 1;
@@ -351,7 +376,7 @@ impl PoolHealth {
             && self.underpaying.ms < PATIENCE_MS + BATCH_MS;
         if self.underpaying.ms >= PATIENCE_MS && !waiting {
             return Some(format!(
-                "the pool pays for less than half of the work it gets{said}"
+                "the pool pays for less than half of the work it gets, or its difficulty is far below what the rig reports{said}"
             ));
         }
         if self.out_of_reach >= PATIENCE_MS {
@@ -900,11 +925,13 @@ impl OrderStore {
         h.entry(id.to_string()).or_default().refused(now_ms());
     }
 
-    /// The rig proved `work` for the order by a share, sent to the pool or not,
-    /// that the pool owes at `difficulty`. Hot-path: in-memory only.
-    pub fn note_proven(&self, id: &str, work: f64, difficulty: f64) {
+    /// The rig proved a share for the order, sent to the pool or not, measured at
+    /// `measured` with a hash that met `found`. The pool owes it at `difficulty`.
+    /// Hot-path: in-memory only.
+    pub fn note_proven(&self, id: &str, measured: f64, found: f64, difficulty: f64) {
         let mut h = self.health.lock().unwrap();
         let e = h.entry(id.to_string()).or_default();
+        let work = e.work(measured, found);
         e.proven(work, difficulty, now_ms());
     }
 
@@ -1601,6 +1628,28 @@ mod tests {
             h.sent(shares, now);
             answer(h, now);
         }
+    }
+
+    #[test]
+    fn a_device_that_hides_its_easy_shares_shows_what_it_really_mines() {
+        // The hash of a share at difficulty d meets d / u, u even in 0..1.
+        let mut u = 0.5;
+        let mut found = |difficulty: f64| {
+            u = (u + 0.618_033_988_749_895) % 1.0;
+            difficulty / f64::max(u, 1e-6)
+        };
+        let mut h = PoolHealth::default();
+        for n in 0..500 {
+            let work = h.work(10.0, found(10.0));
+            assert!((10.0..15.0).contains(&work), "{n}: {work}");
+        }
+        for _ in 0..FOUND_WINDOW {
+            h.work(1.0, found(640.0));
+        }
+        let work = h.work(1.0, found(640.0));
+        assert!((600.0..800.0).contains(&work), "{work}");
+        // A small miner beside the big one owes for its own.
+        assert!(h.work(1.0, found(1.0)) < 20.0);
     }
 
     #[tokio::test]

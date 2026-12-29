@@ -153,12 +153,14 @@ fn diff(t: [u8; 32]) -> f64 {
 #[test]
 fn a_share_meeting_the_pool_target_is_forwarded_and_measured() {
     let n = nonce_where(|h| le_leq(h, &up()));
+    let mut g = gate();
     assert_eq!(
-        gate().check_extended(&share(1, n)),
+        g.check_extended(&share(1, n)),
         Verdict::Forward {
             measured: Some(diff(down()))
         }
     );
+    assert_eq!(g.found(), diff(oracle_hash(n)));
 }
 
 #[test]
@@ -862,31 +864,6 @@ fn version_bits_the_pool_does_not_allow_are_not_proven() {
 }
 
 #[test]
-fn a_device_that_hides_its_easy_shares_shows_what_it_really_mines() {
-    let mut g = gate();
-    let measured = diff(down());
-    // What an honest miner sends, then only shares 64 times as hard.
-    let mut last = 0;
-    let mut next = |g: &mut ShareGate, least: f64| loop {
-        last += 1;
-        let hash = oracle_hash(last);
-        if le_leq(&hash, &down()) && diff(hash) >= least {
-            g.check_extended(&share(1, last));
-            return;
-        }
-    };
-    for n in 0..200 {
-        next(&mut g, 0.0);
-        let work = g.work(measured);
-        assert!((measured..3.0 * measured).contains(&work), "{n}: {work}");
-    }
-    for _ in 0..WORTHS {
-        next(&mut g, 64.0 * measured);
-    }
-    assert!(g.work(measured) > 60.0 * measured);
-}
-
-#[test]
 fn a_share_found_before_a_raise_counts_at_the_target_of_its_job() {
     let mut g = gate();
     let n = nonce_where(|h| le_leq(h, &down()) && !le_leq(h, &up()));
@@ -898,15 +875,18 @@ fn a_share_found_before_a_raise_counts_at_the_target_of_its_job() {
 #[test]
 fn a_miner_is_told_of_a_new_block_that_the_pool_does_not_point_out() {
     let mut g = sv1_gate_on(Some(up()));
-    let mut told = |id: &str, prev_hash: &str| {
+    let mut told = |id: &str, prev_hash: &str, bits: &str| {
         let mut notify: serde_json::Value = serde_json::from_str(&notify_line()).unwrap();
         notify["params"][0] = id.into();
         notify["params"][1] = prev_hash.into();
+        notify["params"][6] = bits.into();
         notify["params"][8] = false.into();
         let line = g.line_to_miner(format!("{notify}\n")).unwrap();
         serde_json::from_str::<serde_json::Value>(&line).unwrap()["params"][8].clone()
     };
-    assert_eq!(told("1", &"11".repeat(32)), true);
-    assert_eq!(told("2", &"11".repeat(32)), false);
-    assert_eq!(told("3", &"22".repeat(32)), true);
+    assert_eq!(told("1", &"11".repeat(32), "1702f4d5"), true);
+    assert_eq!(told("2", &"11".repeat(32), "1702f4d5"), false);
+    assert_eq!(told("3", &"22".repeat(32), "1702f4d5"), true);
+    // testnet4 makes a block easier when none comes for a while.
+    assert_eq!(told("4", &"22".repeat(32), "1d00ffff"), true);
 }

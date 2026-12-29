@@ -93,10 +93,6 @@ const NTIME_SLACK: u32 = 600;
 #[cfg(test)]
 pub const PROVEN_NONCE: u32 = 0x600d_600d;
 
-/// How many shares [`ShareGate::work`] looks back on, and how many it needs.
-const WORTHS: usize = 32;
-const WORTHS_LEAST: usize = 8;
-
 /// What to do with one share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Verdict {
@@ -198,8 +194,8 @@ pub struct ShareGate {
     /// The version bits the pool lets its miners roll in the jobs to come, where
     /// that is less than SV2 allows.
     version_mask: u32,
-    /// What the last measured shares were really worth, at most [`WORTHS`].
-    worths: VecDeque<f64>,
+    /// The difficulty that the hash of the last share met.
+    found: f64,
     vardiff: VardiffState,
     /// Hashrate estimate (H/s) that sizes the miner target.
     estimate: f32,
@@ -328,7 +324,7 @@ impl ShareGate {
             refused: Vec::new(),
             tip: None,
             version_mask: u32::MAX,
-            worths: VecDeque::new(),
+            found: 0.0,
             vardiff: VardiffState::new().expect("the system clock is past the epoch"),
             estimate: 0.0,
             seed: Seed::Pool,
@@ -639,7 +635,8 @@ impl ShareGate {
     pub fn check_extended(&mut self, share: &SubmitSharesExtendedOwned) -> Verdict {
         #[cfg(test)]
         if share.nonce == PROVEN_NONCE && self.job(share.job_id).is_some() {
-            let measured = Some(difficulty(self.pool_bound(share.job_id)));
+            self.found = difficulty(self.pool_bound(share.job_id));
+            let measured = Some(self.found);
             return Verdict::Forward { measured };
         }
         if !self.may_roll(share.job_id, share.version) {
@@ -655,7 +652,8 @@ impl ShareGate {
     pub fn check_standard(&mut self, share: &SubmitSharesStandard) -> Verdict {
         #[cfg(test)]
         if share.nonce == PROVEN_NONCE && self.job(share.job_id).is_some() {
-            let measured = Some(difficulty(self.pool_bound(share.job_id)));
+            self.found = difficulty(self.pool_bound(share.job_id));
+            let measured = Some(self.found);
             return Verdict::Forward { measured };
         }
         if !self.may_roll(share.job_id, share.version) {
@@ -678,18 +676,10 @@ impl ShareGate {
         }
     }
 
-    /// The work behind a share measured at `measured`. A device may keep shares to
-    /// itself that are easier than its chips report: on a target easier than
-    /// that, each one it does send took more work than the target says. The
-    /// easiest of the last ones shows it, as out of n it comes 1/n above the
-    /// difficulty that was really mined.
-    pub fn work(&self, measured: f64) -> f64 {
-        let n = self.worths.len();
-        if n < WORTHS_LEAST {
-            return measured;
-        }
-        let easiest = self.worths.iter().copied().fold(f64::INFINITY, f64::min);
-        measured.max(easiest * n as f64 / (n + 1) as f64)
+    /// The difficulty that the hash of the last measured share met, at least the
+    /// one it was measured at.
+    pub fn found(&self) -> f64 {
+        self.found
     }
 
     /// A share the gate cannot place (no job, no client channel, not
@@ -709,14 +699,11 @@ impl ShareGate {
         };
         self.vardiff.increment_shares_since_last_update();
         let h = Target::from_le_bytes(raw);
+        self.found = difficulty(h);
         let job = self.job(job_id);
         let measured = self.measured_for(h, job);
         if measured.is_some() {
             self.placed_since_retarget += 1;
-            if self.worths.len() == WORTHS {
-                self.worths.pop_front();
-            }
-            self.worths.push_back(difficulty(h));
         }
         if block {
             return Verdict::Block { measured };
@@ -835,8 +822,8 @@ pub struct Sv1Gate {
     /// may roll, to rebuild a rolled version.
     job_versions: HashMap<u32, (u32, u32)>,
     next_job_id: u32,
-    /// The prev-hash of the last job.
-    prev_hash: Option<U256Owned>,
+    /// What the last job was for.
+    block: Option<translate::Block>,
     /// The miner difficulty last sent, so an unchanged one is not repeated.
     sent_difficulty: Option<f64>,
     /// The version bits the miner may roll in the jobs to come.
@@ -868,7 +855,7 @@ impl Sv1Gate {
             job_order: VecDeque::new(),
             job_versions: HashMap::new(),
             next_job_id: 1,
-            prev_hash: None,
+            block: None,
             sent_difficulty: None,
             version_mask: translate::VERSION_ROLLING_MASK,
         })
@@ -988,7 +975,7 @@ impl Sv1Gate {
         self.job_order.push_back((notify.job_id.clone(), id));
         self.job_versions
             .insert(id, (notify.version.0, self.version_mask));
-        let as_future = translate::is_new_block(notify, &mut self.prev_hash);
+        let as_future = translate::is_new_block(notify, &mut self.block);
         match translate::sv1_notify_to_sv2_job(notify, 0, id, as_future, true) {
             Ok((job, prev)) => {
                 self.gate.on_extended_job(job);
@@ -1004,9 +991,9 @@ impl Sv1Gate {
         as_future
     }
 
-    /// See [`ShareGate::work`].
-    pub fn work(&self, measured: f64) -> f64 {
-        self.gate.work(measured)
+    /// See [`ShareGate::found`].
+    pub fn found(&self) -> f64 {
+        self.gate.found()
     }
 
     /// A `mining.submit` the relay could not parse: forwarded unmeasured,

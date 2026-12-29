@@ -224,7 +224,7 @@ pub enum VersionRolling {
 impl VersionRolling {
     /// Whether a miner may roll all the bits usual in SV1. One on a Standard
     /// channel cannot be told not to. It may roll a few more by SV2's rules, but
-    /// firmware does so only once it has used these up on a job.
+    /// where the chips do the rolling, only once they used these up on a job.
     pub fn is_usual(self) -> bool {
         self.mask() & VERSION_ROLLING_MASK == VERSION_ROLLING_MASK
     }

@@ -177,13 +177,16 @@ fn notification_params(line: &str, method: &str) -> Option<serde_json::Value> {
     v.get("params").cloned()
 }
 
-/// Whether `notify` starts a new block, given the prev-hash of the job before,
-/// which it replaces. The prev-hash alone tells: a pool may send `clean_jobs`
-/// within a block, and what is found on the jobs before still solves it.
-pub fn is_new_block(notify: &server_to_client::Notify, last: &mut Option<U256Owned>) -> bool {
-    let prev_hash = Some(notify.prev_hash.0.clone());
-    let changed = *last != prev_hash;
-    *last = prev_hash;
+/// The block before the one being mined, and the difficulty bits of this one.
+pub type Block = (U256Owned, u32);
+
+/// Whether `notify` starts a new block, given what the job before was for, which
+/// it replaces. A pool may send `clean_jobs` within a block, and what is found on
+/// the jobs before still solves it.
+pub fn is_new_block(notify: &server_to_client::Notify, last: &mut Option<Block>) -> bool {
+    let block = Some((notify.prev_hash.0.clone(), notify.bits.0));
+    let changed = *last != block;
+    *last = block;
     changed
 }
 

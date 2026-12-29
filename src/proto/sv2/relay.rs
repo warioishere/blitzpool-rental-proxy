@@ -1388,8 +1388,8 @@ struct Sv1UpState {
     next_extranonce2: u64,
     next_job_id: u32,
     job_map: HashMap<u32, Sv1JobInfo>,
-    /// The prev-hash of the last job.
-    prev_hash: Option<U256Owned>,
+    /// What the last job was for.
+    block: Option<translate::Block>,
 }
 
 impl Sv1UpState {
@@ -1577,7 +1577,7 @@ async fn handle_sv1_line(
             let jid = s.next_job_id;
             s.next_job_id = s.next_job_id.wrapping_add(1);
             s.job_map.remove(&jid.wrapping_sub(TRANSLATED_JOBS));
-            let as_future = translate::is_new_block(&notify, &mut s.prev_hash);
+            let as_future = translate::is_new_block(&notify, &mut s.block);
             // SV2 has only yes and no. Its yes covers a few bits more than SV1's
             // mask, and the shares of a miner that rolls those are of no use.
             let version_rolling = s.version_rolling;
@@ -2427,8 +2427,8 @@ async fn serve_miner(
                                 crate::session::live_rental(&inner.routing, inner.upstream_alive);
                             inner.delivery.measured(d, rental, &session.orders);
                             if let Some(order_id) = rental {
-                                let work = channel.gate.work(d);
-                                session.orders.note_proven(order_id, work, billed);
+                                let found = channel.gate.found();
+                                session.orders.note_proven(order_id, d, found, billed);
                             }
                         }
                         if let Verdict::Withhold { measured } = verdict {
