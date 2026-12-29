@@ -176,6 +176,7 @@ pub(super) fn parse_miner_open(frame: &mut Sv2Frame) -> Option<MinerOpen> {
                 request_id: m.request_id,
                 nominal_hash_rate: m.nominal_hash_rate,
                 max_target: m.max_target.as_bytes().to_vec(),
+                version_bits: 0,
             },
         }),
         Mining::OpenExtendedMiningChannel(m) => Some(MinerOpen {
@@ -185,6 +186,7 @@ pub(super) fn parse_miner_open(frame: &mut Sv2Frame) -> Option<MinerOpen> {
                 nominal_hash_rate: m.nominal_hash_rate,
                 max_target: m.max_target.as_bytes().to_vec(),
                 min_extranonce_size: m.min_extranonce_size,
+                version_bits: 0,
             },
         }),
         _ => None,

@@ -89,6 +89,9 @@ const DEFAULT_IDLE_GRACE: Duration = Duration::from_secs(30);
 pub(crate) type Read = NoiseTcpReadHalf;
 pub(crate) type Write = NoiseTcpWriteHalf;
 
+mod device;
+use device::Device;
+
 /// The miner's channel-open request.
 #[derive(Clone)]
 pub(crate) enum OpenSpec {
@@ -96,12 +99,16 @@ pub(crate) enum OpenSpec {
         request_id: u32,
         nominal_hash_rate: f32,
         max_target: Vec<u8>,
+        /// As of [`Device::version_bits`].
+        version_bits: u32,
     },
     Extended {
         request_id: u32,
         nominal_hash_rate: f32,
         max_target: Vec<u8>,
         min_extranonce_size: u16,
+        /// As of [`Device::version_bits`].
+        version_bits: u32,
     },
 }
 
@@ -115,6 +122,33 @@ impl OpenSpec {
     }
     fn is_extended(&self) -> bool {
         matches!(self, OpenSpec::Extended { .. })
+    }
+
+    /// Take in what the connection said about the device that opens this.
+    fn opened_by(&mut self, device: &Device) {
+        match self {
+            OpenSpec::Standard {
+                nominal_hash_rate,
+                version_bits,
+                ..
+            }
+            | OpenSpec::Extended {
+                nominal_hash_rate,
+                version_bits,
+                ..
+            } => *version_bits = device.version_bits(*nominal_hash_rate),
+        }
+    }
+
+    /// The version bits a pool must let the miner roll.
+    fn version_bits(&self) -> u32 {
+        match self {
+            // It cannot be told not to roll, and has nothing else to roll.
+            OpenSpec::Standard { version_bits, .. } => {
+                version_bits | translate::VERSION_ROLLING_MASK
+            }
+            OpenSpec::Extended { version_bits, .. } => *version_bits,
+        }
     }
 
     /// The share gate for a channel opened with this spec on an upstream that
@@ -948,10 +982,12 @@ impl Sv2Session {
         (i.routing.clone(), i.active.target.clone())
     }
 
-    /// Whether one of the rig's miners is on a Standard channel.
-    pub async fn has_standard_channel(&self) -> bool {
+    /// The version bits a pool must let the rig's miners roll.
+    pub async fn version_bits(&self) -> u32 {
         let i = self.inner.lock().await;
-        i.channels.iter().any(|c| !c.spec.is_extended())
+        i.channels
+            .iter()
+            .fold(0, |bits, c| bits | c.spec.version_bits())
     }
 
     /// See [`AnySession::is_deserted`].
@@ -1380,6 +1416,8 @@ struct Sv1UpState {
     /// Extended channel (miner rolls its own extranonce) vs Standard (the proxy
     /// assembles the coinbase + folds the merkle root and rolls the extranonce2).
     extended: bool,
+    /// The version bits the miner cannot do without.
+    version_bits: u32,
     /// The SV1 pool's fixed extranonce1 (the coinbase prefix for Standard builds).
     extranonce1: Vec<u8>,
     /// The extranonce2 byte length the SV1 pool allows.
@@ -1416,6 +1454,15 @@ impl Sv1UpState {
     }
 }
 
+/// A pool that grants fewer version bits than the miner needs. It may serve the
+/// order's other miners well.
+#[derive(Debug, thiserror::Error)]
+#[error("the pool allows version bits {granted:08x}, this device needs {needed:08x}: connect it over SV1 or use an SV2 pool")]
+pub struct TooFewVersionBits {
+    pub granted: u32,
+    pub needed: u32,
+}
+
 /// Connect an SV1 pool for translation: the shared SV1 handshake with the
 /// proxy's own version-rolling `configure`, plus what the translator needs from
 /// it (granted version mask, extranonce as bytes, initial difficulty). Refuses a
@@ -1426,10 +1473,9 @@ async fn connect_sv1_upstream(
     spec: &OpenSpec,
 ) -> anyhow::Result<Sv1UpConn> {
     let conn = sv1::connect_pool(target, user_identity).await?;
-    // The miner on a Standard channel cannot be told not to roll the version.
-    let mask = conn.version_rolling.mask();
-    if !spec.is_extended() && !conn.version_rolling.is_usual() {
-        bail!("the pool allows version bits {mask:08x} only, and a standard channel rolls more");
+    let (granted, needed) = (conn.version_rolling.mask(), spec.version_bits());
+    if needed & !granted != 0 {
+        return Err(TooFewVersionBits { granted, needed }.into());
     }
     let initial_diff = conn
         .prelude
@@ -1545,9 +1591,8 @@ fn spawn_sv1_translate_reader(
             }
             let named = RpcMessage::parse(l).ok();
             let mask = named.as_ref().and_then(|m| m.version_mask());
-            if !state.lock().await.extended
-                && mask.is_some_and(|mask| !VersionRolling::Granted(mask).is_usual())
-            {
+            let needed = state.lock().await.version_bits;
+            if mask.is_some_and(|granted| needed & !granted != 0) {
                 break "the pool allows fewer version bits than the miner rolls".to_string();
             }
             if named.is_some_and(|m| m.extranonce().is_some()) {
@@ -1910,6 +1955,7 @@ impl Sv2Session {
             version_rolling: conn.version_rolling,
             user_name: up_ident,
             extended: channel.spec.is_extended(),
+            version_bits: channel.spec.version_bits(),
             extranonce1: conn.extranonce1,
             extranonce2_size: conn.extranonce2_size,
             next_job_id: 1,
@@ -2092,12 +2138,13 @@ pub async fn handle_seller_miner_sv2(
     let (mut down_read, down_write) = stream.into_split();
 
     // 1. Miner SetupConnection.
-    let setup = tokio::time::timeout(MINER_LOGIN_TIMEOUT, read_one(&mut down_read))
+    let mut setup = tokio::time::timeout(MINER_LOGIN_TIMEOUT, read_one(&mut down_read))
         .await
         .context("no SetupConnection in time")??;
     if wire::msg_type(&setup) != common::MESSAGE_TYPE_SETUP_CONNECTION {
         bail!("expected SetupConnection from miner");
     }
+    let device = Device::of(&mut setup);
 
     // 2. Acknowledge setup (flags=0, permissive). Register-only: no upstream is
     //    contacted yet — it is resolved from the worker in the OpenMiningChannel
@@ -2114,8 +2161,9 @@ pub async fn handle_seller_miner_sv2(
     let mut open_frame = tokio::time::timeout(FIRST_OPEN_TIMEOUT, read_one(&mut down_read))
         .await
         .context("no channel opened in time")??;
-    let MinerOpen { spec, worker } =
+    let MinerOpen { mut spec, worker } =
         parse_miner_open(&mut open_frame).ok_or_else(|| anyhow!("expected OpenMiningChannel"))?;
+    spec.opened_by(&device);
     // Asked here as well as under the gate below: a gate is kept per worker
     // name, so only a name that is known may have one.
     if ctx.place(&worker).await?.is_none() {
@@ -2129,6 +2177,7 @@ pub async fn handle_seller_miner_sv2(
         &ctx,
         &peer,
         &worker,
+        &device,
         (&session, member, reconnect),
         &mut down_read,
         &to_miner,
@@ -2275,10 +2324,11 @@ async fn join_rig(
             let upstream = match upstream {
                 Ok((pool, ())) => pool,
                 Err(e) => {
-                    let _ = to_miner.send(open_channel_error(
-                        spec.request_id(),
-                        "upstream rejected channel open",
-                    )?);
+                    let why = match e.downcast_ref::<TooFewVersionBits>() {
+                        Some(e) => e.to_string(),
+                        None => "upstream rejected channel open".to_string(),
+                    };
+                    let _ = to_miner.send(open_channel_error(spec.request_id(), &why)?);
                     return Err(e);
                 }
             };
@@ -2328,6 +2378,7 @@ async fn serve_miner(
     ctx: &ProxyContext,
     peer: &str,
     worker: &str,
+    device: &Device,
     (session, member_id, mut reconnect_rx): (&Arc<Sv2Session>, u32, ReconnectSignal),
     down_read: &mut Read,
     to_miner: &mpsc::UnboundedSender<Sv2Frame>,
@@ -2354,7 +2405,8 @@ async fn serve_miner(
             // rewritten); the upstream reader finalizes it on success. A
             // translated SV1 upstream carries a single extranonce1, so it
             // can't multiplex extra channels — refuse them loudly.
-            if let Some(open) = parse_miner_open(&mut frame) {
+            if let Some(mut open) = parse_miner_open(&mut frame) {
+                open.spec.opened_by(device);
                 // One worker per connection, as on SV1: the rig's upstream
                 // is logged in as this worker, and its rental would be
                 // billed for the other one's shares.

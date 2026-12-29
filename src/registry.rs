@@ -27,8 +27,8 @@ use crate::control::{accept_ratio, accept_ratio_low, AnySession, SessionStatus};
 pub struct Miners {
     pub sv1: bool,
     pub sv2: bool,
-    /// SV2 miners on Standard channels.
-    pub standard: bool,
+    /// The version bits its SV2 miners cannot do without.
+    pub version_bits: u32,
 }
 
 impl Miners {
@@ -102,7 +102,7 @@ impl Registry {
                 AnySession::Sv1(_) => miners.sv1 = true,
                 AnySession::Sv2(s) => {
                     miners.sv2 = true;
-                    miners.standard |= s.has_standard_channel().await;
+                    miners.version_bits |= s.version_bits().await;
                 }
             }
         }

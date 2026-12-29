@@ -67,6 +67,11 @@ pool's in the coinbase of each job. A pool must leave its miners at least 5 byte
 of extranonce2 to serve an SV1 miner; that is checked when a rig is registered,
 unless only SV2 miners are connected for it, and by the pool probe.
 
+SV2 lets a miner roll more version bits than SV1 pools usually allow. A device known
+to use them within one job (some Bitaxes from firmware 2.16 on) is refused on an SV1
+pool that does not grant them, and such a pool cannot be rented onto its rig. It can
+connect over SV1 instead.
+
 A connection serves one worker. The SRI translator names a worker per miner unless
 it runs with `aggregate_channels = true`; without it, only its first miner is served.
 

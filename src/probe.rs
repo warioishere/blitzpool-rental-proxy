@@ -51,6 +51,9 @@ pub enum RefusalCode {
     /// The pool leaves its miners too little extranonce for the rig.
     #[serde(rename = "pool-extranonce-too-small")]
     ExtranonceTooSmall,
+    /// The pool lets its miners roll fewer version bits than the rig needs.
+    #[serde(rename = "pool-too-few-version-bits")]
+    TooFewVersionBits,
     /// The first job does not build on the Bitcoin tip.
     #[serde(rename = "pool-wrong-chain")]
     WrongChain,
@@ -249,9 +252,11 @@ async fn sv1_first_job(
         miners,
     )?;
     let mask = conn.version_rolling.mask();
-    if miners.standard && !conn.version_rolling.is_usual() {
-        let detail = format!("version bits {mask:08x} only; the rig's channels roll more");
-        return Err(refuse(RefusalCode::NotStratum, detail));
+    if miners.version_bits & !mask != 0 {
+        let needed = miners.version_bits;
+        let detail =
+            format!("version bits {mask:08x} only; the rig needs {needed:08x}, or an SV2 pool");
+        return Err(refuse(RefusalCode::TooFewVersionBits, detail));
     }
     if let Some(n) = conn
         .prelude
@@ -789,18 +794,18 @@ pub(crate) mod tests {
         let refusal = probe_pool(&pool, "w", both, None).await.unwrap_err();
         assert_eq!(refusal.code, RefusalCode::ExtranonceTooSmall);
 
-        // Standard channels cannot be told not to roll.
         let grants = Rolling::Grants;
-        for (rolling, standard, fits) in [
-            (Rolling::Refuses, true, false),
-            (Rolling::Refuses, false, true),
-            (grants("00c00000"), true, false),
-            (grants("1fffe000"), true, true),
-            (grants("1fffffe0"), true, true),
+        for (rolling, version_bits, fits) in [
+            (Rolling::Refuses, 0x1fff_e000, false),
+            (Rolling::Refuses, 0, true),
+            (grants("00c00000"), 0x1fff_e000, false),
+            (grants("1fffe000"), 0x1fff_e000, true),
+            (grants("1fffe000"), 0x1fff_ffe0, false),
+            (grants("1fffffe0"), 0x1fff_ffe0, true),
         ] {
             let miners = Miners {
                 sv2: true,
-                standard,
+                version_bits,
                 ..Default::default()
             };
             let pool = sv1_pool(Sv1Pool::Rolls(rolling)).await;
@@ -808,9 +813,9 @@ pub(crate) mod tests {
             // The pool sends no job, so one that fits ends there.
             let want = match fits {
                 true => RefusalCode::NoJob,
-                false => RefusalCode::NotStratum,
+                false => RefusalCode::TooFewVersionBits,
             };
-            assert_eq!(refusal.code, want, "{rolling:?} {standard}");
+            assert_eq!(refusal.code, want, "{rolling:?} {version_bits:08x}");
         }
     }
 

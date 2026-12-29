@@ -20,6 +20,7 @@ use sqlx::SqlitePool;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+use crate::proto::sv2::relay::TooFewVersionBits;
 use crate::registry::Registry;
 use crate::session::{UpstreamTarget, DIFF1_HASHES};
 use crate::underpaid::Underpaid;
@@ -1009,7 +1010,10 @@ impl OrderStore {
             }
             Err(e) => e,
         };
-        self.note_pool_failed(id, first);
+        // That is about this one miner, not about the pool.
+        if !err.is::<TooFewVersionBits>() {
+            self.note_pool_failed(id, first);
+        }
         let Some(second) = second else {
             return Err(err);
         };
@@ -1667,6 +1671,33 @@ mod tests {
         let ended = ended_at(&store, t).await;
         assert_eq!(ended.len(), 1, "{ended:?}");
         assert!(ended[0].contains("fits the pool's jobs"), "{ended:?}");
+    }
+
+    #[tokio::test]
+    async fn only_a_pool_that_fails_every_miner_is_put_second() {
+        let store = OrderStore::new(crate::db::test_pool().await);
+        let pool = |url: &str| UpstreamTarget {
+            url: url.into(),
+            ..Default::default()
+        };
+        let (primary, fallback) = (pool("primary"), pool("fallback"));
+        let too_few = || TooFewVersionBits {
+            granted: 0,
+            needed: 1,
+        };
+        for (err, then) in [
+            (anyhow::Error::from(too_few()), &primary),
+            (anyhow::anyhow!("down"), &fallback),
+        ] {
+            let mut err = Some(err);
+            let first = |_| std::future::ready(err.take().map_or(Ok(()), Err));
+            let pools = (&primary, Some(&fallback));
+            let (taken, ()) = store.connect("o", pools, first).await.unwrap();
+            assert_eq!(taken, fallback);
+            let works = |_| std::future::ready(anyhow::Ok(()));
+            let (taken, ()) = store.connect("o", pools, works).await.unwrap();
+            assert_eq!(&taken, then);
+        }
     }
 
     #[tokio::test]

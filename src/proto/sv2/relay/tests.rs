@@ -258,8 +258,26 @@ impl MockMiner {
     }
 
     async fn setup(&mut self) -> anyhow::Result<()> {
+        self.setup_as("", "", 0).await
+    }
+
+    async fn setup_as(&mut self, vendor: &str, hardware: &str, flags: u32) -> anyhow::Result<()> {
+        let text = |s: &str| Str0255Owned::try_from(s.to_string()).unwrap();
+        let setup = SetupConnectionOwned {
+            protocol: Protocol::MiningProtocol,
+            min_version: 2,
+            max_version: 2,
+            flags,
+            endpoint_host: text(""),
+            endpoint_port: 0,
+            vendor: text(vendor),
+            hardware_version: text(hardware),
+            firmware: text(""),
+            device_id: text(""),
+        };
+        let setup = AnyMessageOwned::Common(CommonMessagesOwned::SetupConnection(setup));
         self.write
-            .write_frame(setup_connection())
+            .write_frame(wire::frame_from(setup))
             .await
             .map_err(|e| anyhow!("{e:?}"))?;
         loop {
@@ -286,6 +304,7 @@ impl MockMiner {
         min_extranonce_size: u16,
     ) -> anyhow::Result<()> {
         let spec = OpenSpec::Extended {
+            version_bits: 0,
             request_id,
             nominal_hash_rate: 1.0e12,
             max_target: vec![0xffu8; 32],
@@ -346,6 +365,7 @@ impl MockMiner {
         request_id: u32,
     ) -> anyhow::Result<(u32, Vec<u8>)> {
         let spec = OpenSpec::Standard {
+            version_bits: 0,
             request_id,
             nominal_hash_rate: 1.0e12,
             max_target: vec![0xffu8; 32],
@@ -842,6 +862,7 @@ async fn mock_pool_two_groups(listener: TcpListener, keys: NoiseKeys) -> anyhow:
         };
         let size = match &open.spec {
             OpenSpec::Extended {
+                version_bits: 0,
                 min_extranonce_size,
                 ..
             } => *min_extranonce_size,
@@ -3256,6 +3277,7 @@ async fn an_sv2_miner_under_a_high_pool_difficulty_is_measured_on_its_own_target
     miner.setup().await.unwrap();
     // A small device (1 kH/s): its vardiff target is CPU-mineable.
     let spec = OpenSpec::Extended {
+        version_bits: 0,
         request_id: 1,
         nominal_hash_rate: 1.0e3,
         max_target: vec![0xffu8; 32],
@@ -4761,6 +4783,7 @@ async fn ends_when_nothing_is_accepted(junk: bool) -> bool {
     miner.setup().await.unwrap();
     // A device of 1 H/s, so the miner target is as easy as they come.
     let spec = OpenSpec::Extended {
+        version_bits: 0,
         request_id: 1,
         nominal_hash_rate: 1.0,
         max_target: vec![0xff; 32],
@@ -5510,6 +5533,7 @@ async fn a_really_mined_share_is_billed_whatever_miner_and_pool_speak() {
             let extended = miner == Speaks::Extended;
             let (spec, answer) = if extended {
                 let spec = OpenSpec::Extended {
+                    version_bits: 0,
                     request_id,
                     nominal_hash_rate,
                     max_target,
@@ -5519,6 +5543,7 @@ async fn a_really_mined_share_is_billed_whatever_miner_and_pool_speak() {
                 (spec, answer)
             } else {
                 let spec = OpenSpec::Standard {
+                    version_bits: 0,
                     request_id,
                     nominal_hash_rate,
                     max_target,
@@ -5783,4 +5808,49 @@ async fn an_sv1_miner_is_billed_at_the_target_its_sv2_pool_eased_to() {
     }
     sv1_read_until(&mut lines, |v| v["id"] == json!(9)).await;
     assert_eq!(booked(&orders, &order.id).await, (1, 1000.0));
+}
+
+/// A Bitaxe Max, whose firmware rolls the bits first that SV1 pools do not allow.
+async fn open_as_a_bitaxe_max(addr: std::net::SocketAddr) -> (MockMiner, anyhow::Result<Vec<u8>>) {
+    let mut miner = MockMiner::connect(addr).await.unwrap();
+    miner.setup_as("bitaxe", "BM1397", 1 << 2).await.unwrap();
+    let opened = tokio::time::timeout(Duration::from_secs(5), miner.open(RIG, 1)).await;
+    let prefix = opened.map_err(|e| anyhow!(e)).and_then(|opened| opened);
+    (miner, prefix.map(|(_, prefix)| prefix))
+}
+
+#[tokio::test]
+async fn a_miner_is_kept_off_an_sv1_pool_that_allows_too_few_version_bits() {
+    use crate::probe::tests::{sv1_pool, Rolling, Sv1Pool};
+    for (mask, taken) in [("1fffe000", false), ("1fffffe0", true)] {
+        let ctx = sv2_ctx().await;
+        let pool = sv1_pool(Sv1Pool::Rolls(Rolling::Grants(mask))).await;
+        register_rig(&ctx.sellers, RIG, pool).await;
+        let addr = spawn_sv2_proxy(ctx).await;
+        let (_max, opened) = open_as_a_bitaxe_max(addr).await;
+        assert_eq!(opened.is_ok(), taken, "{mask}");
+        // One that gets by with fewer is served by either.
+        let mut other = MockMiner::connect(addr).await.unwrap();
+        other.setup().await.unwrap();
+        other.open(RIG, 1).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_miner_that_does_not_fit_the_primary_mines_on_the_fallback() {
+    use crate::probe::tests::{sv1_pool, Rolling, Sv1Pool};
+    let ctx = sv2_ctx().await;
+    let registry = ctx.registry.clone();
+    let primary = sv1_pool(Sv1Pool::Rolls(Rolling::Grants("1fffe000"))).await;
+    let fallback = spawn_mock_pool(0xFB).await;
+    let order = ctx
+        .orders
+        .create(RIG.into(), primary, Some(fallback), 0, 1.0, 0.0);
+    order.await.unwrap();
+    let addr = spawn_sv2_proxy(ctx).await;
+    let (_max, opened) = open_as_a_bitaxe_max(addr).await;
+    assert_eq!(opened.unwrap(), vec![0xFB; 8]);
+    // What the probe goes by when the rig is rented the next time.
+    let bits = registry.miners(RIG).await.version_bits;
+    assert_eq!(bits, translate::SV2_VERSION_ROLLING_MASK);
 }

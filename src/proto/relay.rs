@@ -468,6 +468,7 @@ pub(crate) fn translate_open_spec() -> crate::proto::sv2::relay::OpenSpec {
         // Most permissive max_target — let the pool's vardiff pick the working one.
         max_target: vec![0xff; 32],
         min_extranonce_size: POOL_EXTRANONCE2_MIN,
+        version_bits: 0,
     }
 }
 
