@@ -894,3 +894,19 @@ fn a_share_found_before_a_raise_counts_at_the_target_of_its_job() {
     let measured = g.check_extended(&share(1, n)).measured();
     assert_eq!(measured, Some(diff(down())));
 }
+
+#[test]
+fn a_miner_is_told_of_a_new_block_that_the_pool_does_not_point_out() {
+    let mut g = sv1_gate_on(Some(up()));
+    let mut told = |id: &str, prev_hash: &str| {
+        let mut notify: serde_json::Value = serde_json::from_str(&notify_line()).unwrap();
+        notify["params"][0] = id.into();
+        notify["params"][1] = prev_hash.into();
+        notify["params"][8] = false.into();
+        let line = g.line_to_miner(format!("{notify}\n")).unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()["params"][8].clone()
+    };
+    assert_eq!(told("1", &"11".repeat(32)), true);
+    assert_eq!(told("2", &"11".repeat(32)), false);
+    assert_eq!(told("3", &"22".repeat(32)), true);
+}

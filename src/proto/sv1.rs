@@ -313,7 +313,8 @@ pub async fn handshake_over(
     write.write_all(auth.to_line().as_bytes()).await?;
     let mut answer = read_response(&mut read, &mut prelude, LOGIN_TIMEOUT).await?;
     let decided = answer.result.as_ref().is_some_and(Value::is_boolean);
-    if configured.is_none() && answer.id != auth.id && !decided {
+    let late = answer.id == configure.id || (answer.id != auth.id && !decided);
+    if configured.is_none() && late {
         configured = Some(answer.version_rolling());
         answer = read_response(&mut read, &mut prelude, LOGIN_TIMEOUT).await?;
     }
@@ -549,6 +550,7 @@ mod tests {
         use VersionRolling::*;
         const GRANT: &str = r#"{"id":1,"result":{"version-rolling":true,"version-rolling.mask":"00c00000"},"error":null}"#;
         const NO_ID: &str = r#"{"id":null,"result":null,"error":[-3,"Method not found",null]}"#;
+        const NO: &str = r#"{"id":1,"result":false,"error":[20,"Unsupported",null]}"#;
         const SUB: &str = r#"{"id":"2","result":[[],"deadbeef",4],"error":null}"#;
         const AUTH: &str = r#"{"id":"3","result":true,"error":null}"#;
         let text = |lines: &[&str]| -> &'static str {
@@ -561,6 +563,7 @@ mod tests {
             (text(&[SUB]), text(&[AUTH]), Silent),
             (text(&[SUB, GRANT]), text(&[AUTH]), Granted(0x00c0_0000)),
             (text(&[SUB, NO_ID]), text(&[AUTH]), Refused),
+            (text(&[SUB, NO]), text(&[AUTH]), Refused),
         ] {
             let got = handshake_with(hello, login).await;
             assert_eq!(got.unwrap().version_rolling, want, "{hello}");

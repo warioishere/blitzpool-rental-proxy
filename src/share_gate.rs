@@ -934,8 +934,8 @@ impl Sv1Gate {
     /// when that did not move.
     pub fn line_to_miner(&mut self, line: String) -> Option<String> {
         if let Some(notify) = translate::notify_from_line(&line) {
-            self.on_notify(&notify);
-            return self.notify_for_miner(&line);
+            let new_block = self.on_notify(&notify);
+            return self.notify_for_miner(&line, new_block);
         }
         if let Some(d) = translate::set_difficulty_from_line(&line) {
             self.gate
@@ -945,14 +945,15 @@ impl Sv1Gate {
         Some(line)
     }
 
-    fn notify_for_miner(&self, line: &str) -> Option<String> {
+    fn notify_for_miner(&self, line: &str, new_block: bool) -> Option<String> {
         let mut notify: serde_json::Value = serde_json::from_str(line).ok()?;
         let params = notify.get_mut("params")?.as_array_mut()?;
         let extranonce = self.extranonce.in_coinbase.to_lower_hex_string();
         let first_part = params.get(2)?.as_str()?.to_string() + &extranonce;
         params[2] = first_part.into();
-        // As the gate reads it, whatever way the miner would.
-        let clean_jobs = translate::clean_jobs(params).into();
+        // As the gate reads it, whatever way the miner would. On a new block the
+        // jobs before are over even if the pool does not say so.
+        let clean_jobs = (new_block || translate::clean_jobs(params)).into();
         match params.get_mut(8) {
             Some(given) => *given = clean_jobs,
             None => params.push(clean_jobs),
@@ -971,7 +972,8 @@ impl Sv1Gate {
         Some(translate::set_difficulty_to_line(d))
     }
 
-    fn on_notify(&mut self, notify: &server_to_client::Notify) {
+    /// Returns whether the job starts a new block.
+    fn on_notify(&mut self, notify: &server_to_client::Notify) -> bool {
         let id = self.next_job_id;
         self.next_job_id = self.next_job_id.wrapping_add(1);
         if self.job_order.len() >= SV1_JOBS {
@@ -999,6 +1001,7 @@ impl Sv1Gate {
                 self.gate.refuse(id);
             }
         }
+        as_future
     }
 
     /// See [`ShareGate::work`].
