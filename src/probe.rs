@@ -21,6 +21,7 @@ use crate::proto::sv1;
 use crate::proto::sv2::relay::codec::{parse_new_extended_job, parse_set_new_prev_hash};
 use crate::proto::sv2::relay::{open_on, probe_sv2, ProbeFailure, Read, Write};
 use crate::proto::{connect_tcp, translate, LoginRefused};
+use crate::registry::Miners;
 use crate::session::UpstreamTarget;
 use crate::share_gate::POOL_EXTRANONCE2_MIN;
 
@@ -83,20 +84,23 @@ pub struct PoolJob {
 /// Probe a rental's pools at once: the primary and, when given, the fallback,
 /// each with the worker identity the rental would log in as there. Every pool
 /// named must pass; a failure names the pool (`"primary"` or `"fallback"`).
-/// `miner` as in [`probe_pool`].
+/// `miners` as in [`probe_pool`].
 pub async fn probe_pools(
     primary: &UpstreamTarget,
     primary_identity: &str,
     fallback: Option<(&UpstreamTarget, &str)>,
-    miner: Option<Protocol>,
+    miners: Miners,
     chain: Option<&Electrum>,
 ) -> Result<(), (&'static str, PoolRefusal)> {
-    let (p, f) = tokio::join!(probe_pool(primary, primary_identity, miner, chain), async {
-        match fallback {
-            Some((t, identity)) => Some(probe_pool(t, identity, miner, chain).await),
-            None => None,
+    let (p, f) = tokio::join!(
+        probe_pool(primary, primary_identity, miners, chain),
+        async {
+            match fallback {
+                Some((t, identity)) => Some(probe_pool(t, identity, miners, chain).await),
+                None => None,
+            }
         }
-    });
+    );
     p.map_err(|e| ("primary", e))?;
     if let Some(f) = f {
         f.map_err(|e| ("fallback", e))?;
@@ -104,18 +108,34 @@ pub async fn probe_pools(
     Ok(())
 }
 
+/// How long registering a rig waits for its pool.
+const IDLE_POOL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether a seller's own pool leaves an SV1 miner enough extranonce, as far as
+/// it says so in time. A pool that is down just now may be registered.
+pub async fn leaves_enough(target: &UpstreamTarget, identity: &str) -> Result<(), String> {
+    let handshake = tokio::time::timeout(IDLE_POOL_TIMEOUT, sv1::connect_pool(target, identity));
+    match handshake.await {
+        Ok(Ok(conn)) if conn.extranonce2_size < POOL_EXTRANONCE2_MIN.into() => Err(format!(
+            "the pool leaves its miners {} bytes of extranonce2; at least {POOL_EXTRANONCE2_MIN} are needed",
+            conn.extranonce2_size
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Probe one pool. `identity` is the worker it is logged in as, the one the
-/// rental would use, and `miner` what the rig speaks, if one is connected: the
-/// relays try a pool in that protocol first.
+/// rental would use, and `miners` what the rig has connected: the relays try a
+/// pool in the protocol of the miner first.
 pub async fn probe_pool(
     target: &UpstreamTarget,
     identity: &str,
-    miner: Option<Protocol>,
+    miners: Miners,
     chain: Option<&Electrum>,
 ) -> Result<PoolJob, PoolRefusal> {
     let result: Result<PoolJob, PoolRefusal> = async {
         let deadline = Instant::now() + POOL_TIMEOUT;
-        let job = tokio::time::timeout(POOL_TIMEOUT, first_job(target, identity, miner, deadline))
+        let job = tokio::time::timeout(POOL_TIMEOUT, first_job(target, identity, miners, deadline))
             .await
             .unwrap_or_else(|_| {
                 Err(refuse(
@@ -141,50 +161,51 @@ pub async fn probe_pool(
     result
 }
 
-/// Connect as the relay of a `miner` does, log in, return the first job.
+/// Connect as the relays of `miners` do, log in, return the first job.
 async fn first_job(
     target: &UpstreamTarget,
     identity: &str,
-    miner: Option<Protocol>,
+    miners: Miners,
     deadline: Instant,
 ) -> Result<PoolJob, PoolRefusal> {
     let unreachable = |e| refuse(RefusalCode::Unreachable, format!("{e:#}"));
-    if miner == Some(Protocol::Sv1) {
+    let only_sv1 = miners.sv1 && !miners.sv2;
+    if only_sv1 {
         let tcp = connect_tcp(&target.url).await.map_err(unreachable)?;
         let handshake = sv1::handshake_over(tcp, target, identity);
         match tokio::time::timeout(left(deadline, POOL_TIMEOUT), handshake).await {
             Ok(Err(e)) if e.is::<sv1::NotSv1>() => {}
-            other => return sv1_first_job(other, miner, deadline).await,
+            other => return sv1_first_job(other, miners, deadline).await,
         }
     }
     match probe_sv2(target).await {
-        Ok((read, write)) => sv2_first_job(read, write, identity, miner, deadline).await,
+        Ok((read, write)) => sv2_first_job(read, write, identity, miners, deadline).await,
         Err(ProbeFailure::Unreachable(e)) => Err(unreachable(e)),
         Err(ProbeFailure::NotSv2(e)) => {
             // An SV2 miner is not taken to SV1 on a pool with a key.
-            let sv2_only = miner == Some(Protocol::Sv1)
-                || (miner == Some(Protocol::Sv2) && target.authority_pubkey.is_some());
+            let sv2_only = only_sv1 || (miners.sv2 && target.authority_pubkey.is_some());
             if sv2_only {
                 let detail = format!("no Stratum V2 setup: {e:#}");
                 return Err(refuse(RefusalCode::NotStratum, detail));
             }
             let handshake = sv1::connect_pool(target, identity);
             let handshake = tokio::time::timeout(left(deadline, POOL_TIMEOUT), handshake);
-            sv1_first_job(handshake.await, miner, deadline).await
+            sv1_first_job(handshake.await, miners, deadline).await
         }
     }
 }
 
 /// Refuse a pool whose extranonce is of no use: one the proxy cannot follow the
 /// work with, as a rental leaves such a pool with its first share, or one that
-/// leaves an SV1 `miner` too little.
-fn usable(prefix: usize, rolled: usize, miner: Option<Protocol>) -> Result<(), PoolRefusal> {
+/// leaves an SV1 miner too little. What an offline rig comes back with is not
+/// known.
+fn usable(prefix: usize, rolled: usize, miners: Miners) -> Result<(), PoolRefusal> {
     if prefix + rolled > crate::share_gate::MAX_EXTRANONCE {
         let detail = format!("an extranonce of {} bytes; 32 is the most", prefix + rolled);
         return Err(refuse(RefusalCode::NotStratum, detail));
     }
     let least = usize::from(POOL_EXTRANONCE2_MIN);
-    if miner == Some(Protocol::Sv1) && rolled < least {
+    if (miners.sv1 || !miners.sv2) && rolled < least {
         let detail = format!("an extranonce2 of {rolled} bytes; the rig needs {least}");
         return Err(refuse(RefusalCode::ExtranonceTooSmall, detail));
     }
@@ -199,7 +220,7 @@ fn left(deadline: Instant, cap: Duration) -> Duration {
 /// The first job of the pool behind an SV1 `handshake`.
 async fn sv1_first_job(
     handshake: Result<anyhow::Result<sv1::PoolConn>, tokio::time::error::Elapsed>,
-    miner: Option<Protocol>,
+    miners: Miners,
     deadline: Instant,
 ) -> Result<PoolJob, PoolRefusal> {
     let mut conn = match handshake {
@@ -218,8 +239,13 @@ async fn sv1_first_job(
     usable(
         conn.extranonce1.len() / 2,
         conn.extranonce2_size as usize,
-        miner,
+        miners,
     )?;
+    let mask = conn.version_rolling.mask();
+    if miners.standard && mask != translate::VERSION_ROLLING_MASK {
+        let detail = format!("version bits {mask:08x} only; the rig's channels roll more");
+        return Err(refuse(RefusalCode::NotStratum, detail));
+    }
     if let Some(n) = conn
         .prelude
         .iter()
@@ -259,7 +285,7 @@ async fn sv2_first_job(
     mut read: Read,
     mut write: Write,
     identity: &str,
-    miner: Option<Protocol>,
+    miners: Miners,
     deadline: Instant,
 ) -> Result<PoolJob, PoolRefusal> {
     let spec = crate::proto::relay::translate_open_spec();
@@ -272,7 +298,7 @@ async fn sv2_first_job(
         Ok(Ok(info)) => usable(
             info.extranonce_prefix.len(),
             usize::from(info.extranonce_size),
-            miner,
+            miners,
         )?,
         Ok(Err(e)) => {
             return Err(match e.downcast_ref::<LoginRefused>() {
@@ -448,6 +474,8 @@ pub(crate) mod tests {
         HangsUp,
         /// Like `Silent`, sending this line some time after the login.
         Says(&'static str),
+        /// Sends the first of two lines right after the login, the other later.
+        SaysTwice(&'static str),
         /// Sends a job at difficulty 1000, then difficulty 4000, and accepts
         /// every share after a moment, except one with the nonce `deadbeef`.
         /// Answers `mining.suggest_difficulty` with `true`.
@@ -540,6 +568,13 @@ pub(crate) mod tests {
                             json!({"id": id, "result": true, "error": null}).to_string()
                         }
                         Some("mining.authorize") => match &mode {
+                            Sv1Pool::Retargets => {
+                                let job = json!({"id": null, "method": "mining.notify", "params": [
+                                    "1", sv1_prevhash([0; 32]), COINB1, COINB2, [],
+                                    "20000000", "1702f4d5", "65000000", true
+                                ]});
+                                format!("{}\n{job}", json!({"id": id, "result": true, "error": null}))
+                            }
                             Sv1Pool::Raises => {
                                 let job = json!({"id": null, "method": "mining.notify", "params": [
                                     "1", sv1_prevhash([0; 32]), COINB1, COINB2, [],
@@ -571,6 +606,15 @@ pub(crate) mod tests {
                                 let _ = w.write_all(format!("{ok}\n").as_bytes()).await;
                                 return;
                             }
+                            Sv1Pool::SaysTwice(lines) => {
+                                let ok = json!({"id": id, "result": true, "error": null});
+                                let (first, second) = lines.split_once('\n').unwrap();
+                                if w.write_all(format!("{ok}\n{first}\n").as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                second.to_string()
+                            }
                             Sv1Pool::Says(line) => {
                                 let ok = json!({"id": id, "result": true, "error": null});
                                 if w.write_all(format!("{ok}\n").as_bytes()).await.is_err() {
@@ -579,7 +623,7 @@ pub(crate) mod tests {
                                 tokio::time::sleep(Duration::from_millis(300)).await;
                                 line.to_string()
                             }
-                            Sv1Pool::Silent | Sv1Pool::Leaves(_) | Sv1Pool::Rolls(_) | Sv1Pool::Idle { .. } | Sv1Pool::Retargets => json!({"id": id, "result": true, "error": null}).to_string(),
+                            Sv1Pool::Silent | Sv1Pool::Leaves(_) | Sv1Pool::Rolls(_) | Sv1Pool::Idle { .. } => json!({"id": id, "result": true, "error": null}).to_string(),
                             Sv1Pool::Job { height, prev } | Sv1Pool::JobFor { height, prev, .. } => {
                                 let h = height.to_le_bytes();
                                 let coinb1 = format!(
@@ -697,7 +741,7 @@ pub(crate) mod tests {
             (&keyed, v2, false),
             (&keyed, None, true),
         ] {
-            let probed = probe_pool(pool, "w", miner, None).await;
+            let probed = probe_pool(pool, "w", miner.into(), None).await;
             assert_eq!(probed.is_ok(), passes, "{miner:?} {probed:?}");
         }
     }
@@ -706,7 +750,7 @@ pub(crate) mod tests {
     async fn a_pool_whose_work_cannot_be_followed_is_refused() {
         let extranonce1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let pool = sv1_pool(Sv1Pool::Idle { extranonce1 }).await;
-        let refusal = probe_pool(&pool, "w", None, None).await.unwrap_err();
+        let refusal = probe_pool(&pool, "w", None.into(), None).await.unwrap_err();
         assert!(refusal.detail.contains("38 bytes"), "{}", refusal.detail);
     }
 
@@ -716,9 +760,13 @@ pub(crate) mod tests {
             (4, Some(Protocol::Sv1), false),
             (5, Some(Protocol::Sv1), true),
             (4, Some(Protocol::Sv2), true),
+            // Offline: it may come back with SV1 miners.
+            (4, None, false),
         ] {
             let pool = sv1_pool(Sv1Pool::Leaves(size)).await;
-            let refusal = probe_pool(&pool, "w", miner, None).await.unwrap_err();
+            let refusal = probe_pool(&pool, "w", miner.into(), None)
+                .await
+                .unwrap_err();
             // The pool sends no job, so one that passes this check ends there.
             let want = match passes {
                 true => RefusalCode::NoJob,
@@ -729,13 +777,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn what_a_rigs_miners_need_of_a_pool_adds_up() {
+        let both = Miners {
+            sv1: true,
+            sv2: true,
+            standard: false,
+        };
+        let pool = sv1_pool(Sv1Pool::Leaves(4)).await;
+        let refusal = probe_pool(&pool, "w", both, None).await.unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::ExtranonceTooSmall);
+
+        let pool = sv1_pool(Sv1Pool::Rolls(Rolling::Refuses)).await;
+        for (standard, want) in [(true, RefusalCode::NotStratum), (false, RefusalCode::NoJob)] {
+            let miners = Miners {
+                sv2: true,
+                standard,
+                ..Default::default()
+            };
+            let refusal = probe_pool(&pool, "w", miners, None).await.unwrap_err();
+            assert_eq!(refusal.code, want, "{standard}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_pool_that_sends_the_miner_elsewhere_is_refused() {
         let pool = sv1_pool(Sv1Pool::Says(
             r#"{"id":null,"method":"client.reconnect","params":["elsewhere.example",3333,0]}"#,
         ))
         .await;
         let started = Instant::now();
-        let refusal = probe_pool(&pool, "w", None, None).await.unwrap_err();
+        let refusal = probe_pool(&pool, "w", None.into(), None).await.unwrap_err();
         assert!(
             refusal.detail.contains("client.reconnect"),
             "{}",
@@ -752,7 +823,7 @@ pub(crate) mod tests {
         })
         .await;
         let chain = electrum_at_block1().await;
-        let job = probe_pool(&pool, "bc1qBUYER.rig-bp-proxy", None, Some(&chain))
+        let job = probe_pool(&pool, "bc1qBUYER.rig-bp-proxy", None.into(), Some(&chain))
             .await
             .unwrap();
         assert_eq!(job.protocol, Protocol::Sv1);
@@ -768,7 +839,7 @@ pub(crate) mod tests {
         })
         .await;
         let chain = electrum_at_block1().await;
-        let r = probe_pool(&pool, "w", None, Some(&chain))
+        let r = probe_pool(&pool, "w", None.into(), Some(&chain))
             .await
             .unwrap_err();
         assert_eq!(r.code, RefusalCode::WrongChain);
@@ -783,7 +854,7 @@ pub(crate) mod tests {
         })
         .await;
         let chain = electrum_at_block1().await;
-        let r = probe_pool(&pool, "w", None, Some(&chain))
+        let r = probe_pool(&pool, "w", None.into(), Some(&chain))
             .await
             .unwrap_err();
         assert_eq!(r.code, RefusalCode::WrongChain);
@@ -793,7 +864,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_refused_login_carries_the_pools_reason() {
         let pool = sv1_pool(Sv1Pool::Refuse).await;
-        let r = probe_pool(&pool, "w", None, None).await.unwrap_err();
+        let r = probe_pool(&pool, "w", None.into(), None).await.unwrap_err();
         assert_eq!(r.code, RefusalCode::AuthRefused);
         assert!(r.detail.contains("Unauthorized worker"), "{}", r.detail);
     }
@@ -801,7 +872,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_pool_that_sends_no_job_is_refused() {
         let pool = sv1_pool(Sv1Pool::Silent).await;
-        let r = probe_pool(&pool, "w", None, None).await.unwrap_err();
+        let r = probe_pool(&pool, "w", None.into(), None).await.unwrap_err();
         assert_eq!(r.code, RefusalCode::NoJob);
     }
 
@@ -810,7 +881,7 @@ pub(crate) mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-        let r = probe_pool(&target(addr), "w", None, None)
+        let r = probe_pool(&target(addr), "w", None.into(), None)
             .await
             .unwrap_err();
         assert_eq!(r.code, RefusalCode::Unreachable);
@@ -825,7 +896,7 @@ pub(crate) mod tests {
                 let _ = sock.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             }
         });
-        let r = probe_pool(&target(addr), "w", None, None)
+        let r = probe_pool(&target(addr), "w", None.into(), None)
             .await
             .unwrap_err();
         assert_eq!(r.code, RefusalCode::NotStratum);
@@ -845,7 +916,9 @@ pub(crate) mod tests {
             50,
             tx,
         ));
-        let job = probe_pool(&target(addr), "w", None, None).await.unwrap();
+        let job = probe_pool(&target(addr), "w", None.into(), None)
+            .await
+            .unwrap();
         assert_eq!(job.protocol, Protocol::Sv2);
         assert_eq!(job.height, 0x33_3333);
         assert_eq!(job.prev_hash.to_byte_array(), [0x11; 32]);
@@ -872,9 +945,15 @@ pub(crate) mod tests {
         })
         .await;
         let fallback = sv1_pool(Sv1Pool::Refuse).await;
-        let (pool, r) = probe_pools(&primary, "w", Some((&fallback, "w")), None, None)
-            .await
-            .unwrap_err();
+        let (pool, r) = probe_pools(
+            &primary,
+            "w",
+            Some((&fallback, "w")),
+            Miners::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(pool, "fallback");
         assert_eq!(r.code, RefusalCode::AuthRefused);
     }

@@ -177,8 +177,8 @@ impl Failback {
             }
             round.probed.push(order.id.clone());
             let identity = crate::proto::relay::upstream_worker(&order.target.user, &order.worker);
-            let miner = registry.protocol(&order.worker).await;
-            match crate::probe::probe_pool(&order.target, &identity, miner, chain).await {
+            let miners = registry.miners(&order.worker).await;
+            match crate::probe::probe_pool(&order.target, &identity, miners, chain).await {
                 Ok(_) => track.pass(),
                 Err(_) => track.fail(),
             }

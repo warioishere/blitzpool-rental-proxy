@@ -382,6 +382,10 @@ async fn set_seller(
         password: req.pass,
         authority_pubkey: authority(req.authority)?,
     };
+    let identity = crate::proto::relay::upstream_worker(&target.user, &worker);
+    crate::probe::leaves_enough(&target, &identity)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let rig = crate::store::Rig {
         default_pool: target.clone(),
         advertised_ths: req.advertised_ths,
@@ -575,7 +579,7 @@ async fn probe(
         primary,
         &identity,
         fallback.zip(fallback_identity.as_deref()),
-        s.registry.protocol(worker).await,
+        s.registry.miners(worker).await,
         s.chain.as_deref(),
     )
     .await
@@ -1520,6 +1524,23 @@ mod tests {
         orders.close_booked().await;
         orders.take_finished(now_ms()).await;
         assert_eq!(read().await, (json!("ended"), json!(1)));
+    }
+
+    #[tokio::test]
+    async fn a_rig_is_not_registered_on_a_pool_that_leaves_too_little_extranonce() {
+        use crate::probe::tests::{sv1_pool, Sv1Pool};
+        for (size, status) in [(4, StatusCode::BAD_REQUEST), (8, StatusCode::OK)] {
+            let app = app().await;
+            let pool = sv1_pool(Sv1Pool::Leaves(size)).await;
+            let put = Request::put("/api/sellers/bc1qA.rig1")
+                .header("content-type", "application/json")
+                .header("authorization", BEARER)
+                .body(Body::from(
+                    json!({"url": pool.url, "user": "acct"}).to_string(),
+                ))
+                .unwrap();
+            assert_eq!(app.oneshot(put).await.unwrap().status(), status);
+        }
     }
 
     #[tokio::test]

@@ -130,14 +130,26 @@ pub fn set_difficulty_to_line(value: f64) -> String {
 pub fn notify_from_line(line: &str) -> Option<server_to_client::Notify> {
     let mut params = notification_params(line, "mining.notify")?;
     // The nine standard params; anything a pool appends is not the job.
-    if let Some(a) = params.as_array_mut() {
-        a.truncate(9);
-    }
+    let given = params.as_array_mut()?;
+    let clean_jobs = clean_jobs(given);
+    given.truncate(8);
+    given.push(clean_jobs.into());
     server_to_client::Notify::try_from(json_rpc::Notification {
         method: "mining.notify".to_string(),
         params,
     })
     .ok()
+}
+
+/// Whether the `params` of a `mining.notify` say that the jobs before it are
+/// over. Not every pool sends a JSON boolean, or anything at all.
+pub fn clean_jobs(params: &[serde_json::Value]) -> bool {
+    match params.get(8) {
+        Some(serde_json::Value::Bool(clean)) => *clean,
+        Some(serde_json::Value::Number(n)) => n.as_f64() != Some(0.0),
+        Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true") || s == "1",
+        _ => false,
+    }
 }
 
 /// Parse an SV1 `mining.set_difficulty` line into its difficulty value (the

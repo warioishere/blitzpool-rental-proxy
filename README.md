@@ -64,7 +64,8 @@ An SV1 miner asks for its extranonce before it names its worker, and only the
 worker tells which pool it goes to. The proxy therefore gives every SV1 miner an
 extranonce of its own (1 byte, plus 4 for the miner to roll) and carries the
 pool's in the coinbase of each job. A pool must leave its miners at least 5 bytes
-of extranonce2 to serve an SV1 miner; the pool probe checks that.
+of extranonce2 to serve an SV1 miner; that is checked when a rig is registered and
+by the pool probe.
 
 ## Build
 
@@ -79,7 +80,9 @@ cache; set `SQLX_OFFLINE=true` to build without a database.
 
 Read from the environment at boot. A setting that cannot be used stops the
 start with an error. The process also ends with an error when one of its tasks
-does, so run it under something that restarts it.
+does, so run it under something that restarts it. On SIGTERM it books the
+accepted work first, for up to a minute when the database is slow. It raises its
+own limit of open files as far as the system allows; a miner takes two.
 
 | Variable | Default | |
 |---|---|---|

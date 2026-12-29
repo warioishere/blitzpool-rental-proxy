@@ -48,6 +48,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 webpki-roots = "1"
 # TCP keepalive and user timeout on pool connections (src/proto/mod.rs).
 socket2 = { version = "0.6", features = ["all"] }
+# The limit of open files (src/main.rs).
+libc = "0.2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

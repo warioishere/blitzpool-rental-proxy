@@ -44,6 +44,10 @@ async fn main() -> anyhow::Result<()> {
 
     let listen = std::env::var("RENTAL_PROXY_LISTEN").unwrap_or_else(|_| "0.0.0.0:3333".into());
     let keys = proto::sv2::keys::NoiseKeys::from_env_or_generate()?;
+    match raise_file_limit() {
+        Ok(limit) => info!(limit, "open files"),
+        Err(e) => warn!(error = %e, "raising the limit of open files failed"),
+    }
     info!(%listen, "stratum-rental-proxy starting");
 
     // The Bitcoin tip the pool probe checks a buyer pool's first job against.
@@ -73,6 +77,8 @@ async fn main() -> anyhow::Result<()> {
     // Persistent state (rigs + orders) in one embedded SQLite file.
     let db_url =
         std::env::var("RENTAL_PROXY_DB").unwrap_or_else(|_| "sqlite://rental-proxy.db".into());
+    // SQLite would take it for a database that is gone with the process.
+    anyhow::ensure!(!db_url.trim().is_empty(), "RENTAL_PROXY_DB is empty");
     let pool = db::connect(&db_url)
         .await
         .with_context(|| format!("open state DB {db_url}"))?;
@@ -122,6 +128,7 @@ async fn main() -> anyhow::Result<()> {
     ));
 
     let booked = orders.clone();
+    let sessions = registry.clone();
     let ctx = ProxyContext {
         registry,
         sellers,
@@ -148,14 +155,44 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     // Accepted work is written every few seconds; a restart must not cost the
-    // sellers what came in since.
-    anyhow::ensure!(
-        booked.flush().await,
-        "stopped with accepted work that could not be booked"
-    );
+    // sellers what came in since, however slow the database is just then.
+    sessions.disconnect_all().await;
+    let give_up = tokio::time::Instant::now() + SHUTDOWN_BOOKING;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while !booked.flush().await {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < give_up,
+            "stopped with accepted work that could not be booked"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     anyhow::ensure!(stopped.is_empty(), "{stopped} ended");
     info!("stopped; accepted work is booked");
     Ok(())
+}
+
+/// How long to keep trying to book the last work on the way out. Below the 90 s
+/// that systemd gives a service by default.
+const SHUTDOWN_BOOKING: Duration = Duration::from_secs(60);
+
+/// Raise the limit of open files to the most the system lets this process have,
+/// and return it. A miner takes two, and the usual default is 1024.
+fn raise_file_limit() -> std::io::Result<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls only read or write `limit`, which outlives them.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        limit.rlim_cur = limit.rlim_max;
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(limit.rlim_cur)
 }
 
 /// Accept seller miners on the one port and tell SV1 from SV2 per connection.

@@ -64,6 +64,11 @@ impl Underpaid {
         self.weights.iter().any(|weight| *weight > 0.0)
     }
 
+    /// Whether the doubt is mostly gone.
+    pub fn is_cleared(&self) -> bool {
+        self.weights.iter().all(|weight| *weight < PROOF / 2.0)
+    }
+
     /// Whether the pool pays less than half of what it owes, beyond doubt.
     pub fn is_proven(&self) -> bool {
         self.weights.iter().any(|weight| *weight >= PROOF)

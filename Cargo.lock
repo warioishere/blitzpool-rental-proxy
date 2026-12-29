@@ -2255,6 +2255,7 @@ dependencies = [
  "anyhow",
  "axum",
  "http-body-util",
+ "libc",
  "primitive-types",
  "rand",
  "secp256k1 0.28.2",

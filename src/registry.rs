@@ -20,7 +20,27 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
-use crate::control::{accept_ratio, accept_ratio_low, AnySession, Protocol, SessionStatus};
+use crate::control::{accept_ratio, accept_ratio_low, AnySession, SessionStatus};
+
+/// The kinds of miners a rig has connected; none of them while it is offline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Miners {
+    pub sv1: bool,
+    pub sv2: bool,
+    /// SV2 miners on Standard channels.
+    pub standard: bool,
+}
+
+#[cfg(test)]
+impl From<Option<crate::control::Protocol>> for Miners {
+    fn from(protocol: Option<crate::control::Protocol>) -> Self {
+        Self {
+            sv1: protocol == Some(crate::control::Protocol::Sv1),
+            sv2: protocol == Some(crate::control::Protocol::Sv2),
+            standard: false,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Registry {
@@ -67,16 +87,26 @@ impl Registry {
             .unwrap_or_default()
     }
 
-    /// What the rig's miners speak: SV2 when any of them does, as those are the
-    /// ones with the fewer pools they can be taken to.
-    pub async fn protocol(&self, worker: &str) -> Option<Protocol> {
-        let sessions = self.inner.lock().await;
-        let mut spoken = sessions.get(worker)?.iter().map(AnySession::protocol);
-        let first = spoken.next()?;
-        Some(spoken.fold(first, |all, one| match one {
-            Protocol::Sv2 => one,
-            Protocol::Sv1 => all,
-        }))
+    /// The kinds of miners `worker` has connected.
+    pub async fn miners(&self, worker: &str) -> Miners {
+        let mut miners = Miners::default();
+        for session in self.get_all(worker).await {
+            match session {
+                AnySession::Sv1(_) => miners.sv1 = true,
+                AnySession::Sv2(s) => {
+                    miners.sv2 = true;
+                    miners.standard |= s.has_standard_channel().await;
+                }
+            }
+        }
+        miners
+    }
+
+    /// Drop every miner.
+    pub async fn disconnect_all(&self) {
+        for session in self.inner.lock().await.values().flatten() {
+            session.force_reconnect();
+        }
     }
 
     /// Force every session of `worker` to reconnect; returns how many were
@@ -155,6 +185,7 @@ fn aggregate(mut parts: Vec<SessionStatus>) -> SessionStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::Protocol;
 
     fn status(routing: &str, hs: f64, accepted: u64, submitted: u64) -> SessionStatus {
         SessionStatus {

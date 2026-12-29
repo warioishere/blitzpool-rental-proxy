@@ -64,11 +64,25 @@ impl RpcMessage {
     /// past the proxy to a host the pool names, and at a difficulty that is not
     /// positive every accepted share is billed at nothing.
     pub fn ends_upstream(&self) -> Option<&'static str> {
+        let line = || self.to_line();
         match self.method.as_deref()? {
             "client.reconnect" => Some("the pool sent client.reconnect"),
-            "mining.set_difficulty" => translate::set_difficulty_from_line(&self.to_line())
-                .filter(|d| *d <= 0.0)
-                .map(|_| "the pool set a difficulty that is not positive"),
+            "mining.set_difficulty" => translate::set_difficulty_from_line(&line())
+                .is_none_or(|d| d <= 0.0)
+                .then_some("the pool set a difficulty that is not a positive number"),
+            // A miner may read what the proxy cannot, and would then hash for
+            // the pool unseen, or not hash what the pool expects.
+            "mining.notify" => translate::notify_from_line(&line())
+                .is_none()
+                .then_some("the pool sent a job that is not well-formed"),
+            "mining.set_extranonce" => self
+                .extranonce()
+                .is_none()
+                .then_some("the pool sent an extranonce that is not well-formed"),
+            "mining.set_version_mask" => self
+                .version_mask()
+                .is_none()
+                .then_some("the pool sent a version mask that is not well-formed"),
             _ => None,
         }
     }
@@ -293,16 +307,25 @@ pub async fn handshake_over(
     }
     answer.check_authorized()?;
 
-    // One the pool changed during the login is the connection's own from here
+    // What the pool changed during the login is the connection's own from here
     // on: nobody has seen the first.
     let mut at = 0;
     prelude.retain(|line| {
         at += 1;
-        let changed = RpcMessage::parse(line).ok().and_then(|m| m.extranonce());
-        if let (Some(changed), true) = (&changed, at > subscribed) {
-            (extranonce1, extranonce2_size) = changed.clone();
+        let Ok(msg) = RpcMessage::parse(line) else {
+            return true;
+        };
+        if let Some(mask) = msg.version_mask() {
+            configured = Some(VersionRolling::Granted(mask));
+            return false;
         }
-        changed.is_none()
+        let Some(changed) = msg.extranonce() else {
+            return true;
+        };
+        if at > subscribed {
+            (extranonce1, extranonce2_size) = changed;
+        }
+        false
     });
 
     Ok(PoolConn {
@@ -380,6 +403,41 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn a_line_the_proxy_cannot_read_never_reaches_the_miner() {
+        let job = |last: Value| {
+            let mut params = vec![json!("1"), json!("00".repeat(32)), json!("01"), json!("02")];
+            params.extend([
+                json!([]),
+                json!("20000000"),
+                json!("1d00ffff"),
+                json!("65000000"),
+            ]);
+            params.push(last);
+            RpcMessage::request(Value::Null, "mining.notify", params.into())
+        };
+        for clean_jobs in [json!(true), json!(0), json!(1), json!(null), json!("true")] {
+            assert_eq!(job(clean_jobs).ends_upstream(), None);
+        }
+        let mut short = job(json!(true));
+        short
+            .params
+            .as_mut()
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .truncate(7);
+        assert!(short.ends_upstream().is_some());
+        for (method, params) in [
+            ("mining.set_extranonce", json!(["00", -1])),
+            ("mining.set_version_mask", json!([5])),
+            ("mining.set_difficulty", json!(["much"])),
+        ] {
+            let line = RpcMessage::request(Value::Null, method, params);
+            assert!(line.ends_upstream().is_some(), "{method}");
+        }
+    }
 
     #[test]
     fn only_a_true_authorize_result_counts_as_authorized() {
@@ -496,9 +554,11 @@ mod tests {
             s.write_all(b"{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[512]}\n")
                 .await
                 .unwrap();
-            s.write_all(b"{\"id\":null,\"method\":\"mining.notify\",\"params\":[\"job1\"]}\n")
-                .await
-                .unwrap();
+            s.write_all(
+                b"{\"id\":null,\"method\":\"mining.set_version_mask\",\"params\":[\"00c00000\"]}\n",
+            )
+            .await
+            .unwrap();
             s.write_all(b"{\"id\":2,\"result\":true,\"error\":null}\n")
                 .await
                 .unwrap();
@@ -517,7 +577,7 @@ mod tests {
         assert_eq!(resp.result, Some(json!(true)));
         assert_eq!(prelude.len(), 2, "both handshake notifications kept");
         assert!(prelude[0].contains("set_difficulty"));
-        assert!(prelude[1].contains("notify"));
+        assert!(prelude[1].contains("set_version_mask"));
         // Each kept line must end with a newline so it isn't glued to the next
         // message when forwarded to the miner.
         assert!(prelude[0].ends_with('\n'));

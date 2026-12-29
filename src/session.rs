@@ -159,7 +159,7 @@ impl Delivery {
             return;
         };
         for _ in 0..acked.left_out {
-            orders.note_rejected(order_id, LEFT_OUT.into(), true);
+            orders.note_rejected(order_id, LEFT_OUT.into());
         }
     }
 
@@ -259,36 +259,27 @@ pub fn take_one<T>(queue: &mut Unanswered<T>, seq: u32) -> Option<T> {
     queue.remove(pos).map(|(_, t)| t)
 }
 
-/// A share on its way to the pool.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Worth {
-    /// What it is billed at when accepted.
-    pub billed: f64,
-    /// Whether the gate proved the work in it.
-    pub proven: bool,
-}
-
 /// What a pool's acknowledgement comes to.
 #[derive(Debug, PartialEq)]
 pub struct Acked {
     pub work: f64,
     pub shares: u64,
-    /// Proven shares it settled without accepting them.
+    /// Shares it settled without accepting them.
     pub left_out: u64,
 }
 
 impl Acked {
-    /// The pool settles `sent` and says it accepted `count` shares. A pool that
+    /// The pool settles `sent`, by what each is billed at, and says it accepted `count` shares. A pool that
     /// accepted fewer than it settles does not say which, so the cheapest are
     /// billed; shares it never got are not.
-    pub fn new(mut sent: Vec<Worth>, count: u32) -> Self {
-        sent.sort_by(|a, b| a.billed.total_cmp(&b.billed));
+    pub fn new(mut sent: Vec<f64>, count: u32) -> Self {
+        sent.sort_by(f64::total_cmp);
         let accepted = (count as usize).min(sent.len());
         let (accepted, left_out) = sent.split_at(accepted);
         Self {
-            work: accepted.iter().map(|share| share.billed).sum(),
+            work: accepted.iter().sum(),
             shares: accepted.len() as u64,
-            left_out: left_out.iter().filter(|share| share.proven).count() as u64,
+            left_out: left_out.len() as u64,
         }
     }
 }
@@ -314,16 +305,36 @@ pub const SHORT_LIVED: Duration = Duration::from_secs(30);
 /// Why such a pool is left.
 const UNPROVABLE: &str = "work the proxy cannot follow";
 
-/// Why the session must leave the rental pool it sends a share to, if it must:
-/// `billed` is what the share is worth there, and `followed` whether the gate can
-/// follow the pool's job. One it cannot follow could pay what it likes, unseen.
-/// On a seller's own pool nobody is billed, so it may be as it likes.
-pub fn must_leave(routing: &Routing, billed: f64, followed: bool) -> Option<&'static str> {
-    routing.order_id()?;
-    if !followed {
-        return Some(UNPROVABLE);
+/// What becomes of a share for the pool.
+#[derive(Debug, PartialEq)]
+pub enum Onward {
+    Send,
+    /// The miner is told that it does not count.
+    Refuse,
+    /// The pool is of no use to the rental, for the reason given.
+    Leave(&'static str),
+}
+
+/// Whether a share goes to the pool. `billed` is what it is worth there,
+/// `followed` whether the gate can follow its job, and `proven` whether the gate
+/// proved the work in it.
+///
+/// A rental's pool gets proven work only. It could take other work without
+/// anybody noticing that it does not pay, and a rig could be paid for shares
+/// that are worth less than they seem. On a seller's own pool nobody is billed,
+/// so it may be as it likes.
+pub fn onward(routing: &Routing, billed: f64, followed: bool, proven: bool) -> Onward {
+    if routing.order_id().is_none() {
+        Onward::Send
+    } else if !followed {
+        Onward::Leave(UNPROVABLE)
+    } else if billed < MIN_RENTAL_DIFFICULTY {
+        Onward::Leave(TOO_EASY)
+    } else if proven {
+        Onward::Send
+    } else {
+        Onward::Refuse
     }
-    (billed < MIN_RENTAL_DIFFICULTY).then_some(TOO_EASY)
 }
 
 /// Rolling window of measured-share difficulty → hashrate estimate.
@@ -408,11 +419,7 @@ mod tests {
     async fn what_a_pool_accepts_is_no_hashrate() {
         let orders = crate::orders::OrderStore::new(crate::db::test_pool().await);
         let mut d = Delivery::new();
-        let worth = Worth {
-            billed: 1e15,
-            proven: false,
-        };
-        d.book(Acked::new(vec![worth], 1), &Routing::Idle, "w", &orders);
+        d.book(Acked::new(vec![1e15], 1), &Routing::Idle, "w", &orders);
         assert_eq!(d.accepted_shares, 1);
         assert_eq!(d.hashrate.hashes_per_second(), 0.0);
     }
@@ -658,18 +665,14 @@ mod unanswered_tests {
     #[test]
     fn an_ack_bills_no_more_shares_than_counted_and_sent() {
         let ack = |billed: &[f64], count| {
-            let worth = |b: &f64| Worth {
-                billed: *b,
-                proven: *b >= 10.0,
-            };
-            let acked = Acked::new(billed.iter().map(worth).collect(), count);
+            let acked = Acked::new(billed.to_vec(), count);
             (acked.work, acked.shares, acked.left_out)
         };
         assert_eq!(ack(&[10.0, 30.0], 2), (40.0, 2, 0));
         assert_eq!(ack(&[30.0, 10.0], 1), (10.0, 1, 1));
         assert_eq!(ack(&[10.0], 5), (10.0, 1, 0));
         assert_eq!(ack(&[], 5), (0.0, 0, 0));
-        assert_eq!(ack(&[10.0, 2.0], 0), (0.0, 0, 1));
+        assert_eq!(ack(&[10.0, 2.0], 0), (0.0, 0, 2));
         assert_eq!(ack(&[10.0, 2.0], 1), (2.0, 1, 1));
     }
 }

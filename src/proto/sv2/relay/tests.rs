@@ -50,6 +50,8 @@ fn diff1_target() -> Vec<u8> {
 /// channels and then goes silent cannot catch `open_on` mishandling the frames
 /// of an already-opened channel while the next one is still opening.
 fn initial_job_frames(channel_id: u32, job_id: u32) -> [Sv2Frame; 2] {
+    // For the 8 + 8 bytes of extranonce that the mock pools hand out.
+    let (coinb1, coinb2) = legacy_cb_reserving(16);
     let job = NewExtendedMiningJobOwned {
         channel_id,
         job_id,
@@ -59,8 +61,8 @@ fn initial_job_frames(channel_id: u32, job_id: u32) -> [Sv2Frame; 2] {
         version: 0x2000_0000,
         version_rolling_allowed: true,
         merkle_path: Seq0255Owned::new(Vec::<U256Owned>::new()).expect("empty merkle path"),
-        coinbase_tx_prefix: B064KOwned::try_from(vec![0x01u8; 8]).expect("prefix fits"),
-        coinbase_tx_suffix: B064KOwned::try_from(vec![0x02u8; 8]).expect("suffix fits"),
+        coinbase_tx_prefix: coinb1.try_into().expect("prefix fits"),
+        coinbase_tx_suffix: coinb2.try_into().expect("suffix fits"),
     };
     let prev = SetNewPrevHashOwned {
         channel_id,
@@ -391,7 +393,7 @@ impl MockMiner {
             channel_id,
             sequence_number: seq,
             job_id: 1,
-            nonce: 0,
+            nonce: crate::share_gate::PROVEN_NONCE,
             ntime: 0,
             version: 0x2000_0000,
             extranonce: B032Owned::try_from(vec![0u8; 8]).unwrap(),
@@ -409,7 +411,7 @@ impl MockMiner {
             channel_id,
             sequence_number: seq,
             job_id: 1,
-            nonce: 0,
+            nonce: crate::share_gate::PROVEN_NONCE,
             ntime: 0,
             version: 0x2000_0000,
         };
@@ -4471,6 +4473,7 @@ async fn a_batch_acked_after_a_raise_is_billed_at_what_each_share_was_worth() {
     let mut miner = MockMiner::connect(addr).await.unwrap();
     miner.setup().await.unwrap();
     let (cid, _) = miner.open(RIG, 1).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
     for seq in 1..=3 {
         miner.submit(cid, seq).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -4510,7 +4513,7 @@ async fn an_sv1_miners_batch_acked_after_a_raise_is_billed_at_what_each_share_wa
         .unwrap()["params"][0]
         .clone();
     for id in 10..13 {
-        let params = json!([RIG, job, "0000000000000000", "65000000", "00000000"]);
+        let params = json!([RIG, job, "00000000", "65000000", "600d600d"]);
         let req = json!({"id": id, "method": "mining.submit", "params": params});
         w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -4624,6 +4627,9 @@ async fn worthless_shares_do_not_raise_the_bill_for_a_later_one() {
             set_target(7, target.to_vec()).unwrap()
         };
         write.write_frame(at(4000.0)).await.unwrap();
+        for f in initial_job_frames(7, 1) {
+            write.write_frame(f).await.unwrap();
+        }
         let mut shares = 0;
         while let Ok(mut f) = read_one(&mut read).await {
             let mt = wire::msg_type(&f);
@@ -4854,11 +4860,13 @@ async fn an_sv2_miner_is_not_taken_to_sv1_on_a_pool_with_a_key() {
 #[test]
 fn version_bits_the_sv1_pool_does_not_allow_are_not_sent_to_it() {
     let rolled = |version_rolling, version| {
-        let up = Sv1UpState {
+        let job = Sv1JobInfo {
+            version: 0x2000_0000,
             version_rolling,
-            ..Default::default()
+            sv1_job_id: String::new(),
+            extranonce2: None,
         };
-        up.rolled(version, 0x2000_0000).ok()
+        job.rolled(version).ok()
     };
     let all = translate::VERSION_ROLLING_MASK;
     let (granted, narrow) = (
@@ -5221,7 +5229,7 @@ async fn an_sv1_miners_share_keeps_the_version_of_a_job_that_forbids_rolling() {
     )));
     let (mut lines, mut w, mut shares) = sv1_miner_on(vec![job, prev]).await;
     sv1_read_until(&mut lines, |v| v["method"] == json!("mining.notify")).await;
-    let share = json!({"id": 9, "method": "mining.submit", "params": [RIG, "1", "00000000", "65000000", "00000000", "00000000"]});
+    let share = json!({"id": 9, "method": "mining.submit", "params": [RIG, "1", "00000000", "65000000", "600d600d", "00000000"]});
     w.write_all(format!("{share}\n").as_bytes()).await.unwrap();
     let version = tokio::time::timeout(Duration::from_secs(3), shares.recv()).await;
     assert_eq!(version.expect("no share"), Some(0x2000_4000));
@@ -5352,4 +5360,84 @@ async fn an_sv1_miners_share_is_valid_at_its_sv1_pool() {
     // The proxy proved it as well.
     let status = registry.aggregated_status(RIG).await.unwrap();
     assert!(status.hashrate_hs > 0.0);
+}
+
+#[tokio::test]
+async fn a_miner_that_rolls_too_much_for_its_sv1_pool_is_told_not_to() {
+    let line = r#"{"id":null,"method":"mining.notify","params":["2","0000000000000000000000000000000000000000000000000000000000000000","01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff1003333333","ffffffff0100f2052a010000000000000000",[],"20000000","1702f4d5","65000000",true]}"#;
+    let twice: &'static str = format!("{line}\n{line}").leak();
+    use crate::probe::tests::{sv1_pool, Sv1Pool};
+    let ctx = sv2_ctx().await;
+    register_rig(&ctx.sellers, RIG, sv1_pool(Sv1Pool::SaysTwice(twice)).await).await;
+    let addr = spawn_sv2_proxy(ctx).await;
+    let mut miner = MockMiner::connect(addr).await.unwrap();
+    miner.setup().await.unwrap();
+    let (channel_id, _) = miner.open(RIG, 1).await.unwrap();
+    let mut allowed = Vec::new();
+    while allowed.len() < 2 {
+        let f = tokio::time::timeout(Duration::from_secs(5), read_one(&mut miner.read));
+        let Some(job) = parse_new_extended_job(&mut f.await.expect("no job").unwrap()) else {
+            continue;
+        };
+        allowed.push(job.version_rolling_allowed);
+        let share = SubmitSharesExtendedOwned {
+            channel_id,
+            sequence_number: 1,
+            job_id: job.job_id,
+            nonce: 0,
+            ntime: 0x6500_0000,
+            version: job.version | 0x20,
+            extranonce: B032Owned::try_from(vec![0u8; 8]).unwrap(),
+        };
+        let share = AnyMessageOwned::Mining(MiningOwned::SubmitSharesExtended(share));
+        let share = wire::frame_from(share);
+        miner.write.write_frame(share).await.unwrap();
+    }
+    assert_eq!(allowed, [true, false]);
+}
+
+#[tokio::test]
+async fn only_the_first_miner_of_a_rig_waits_to_find_that_its_pool_speaks_sv1() {
+    use crate::probe::tests::{sv1_pool, Sv1Pool};
+    // It says nothing to the SV2 handshake.
+    let ctx = sv2_ctx().await;
+    register_rig(&ctx.sellers, RIG, sv1_pool(Sv1Pool::Silent).await).await;
+    let addr = spawn_sv2_proxy(ctx).await;
+    let mut miners = Vec::new();
+    for wait in [6_000, 1_000, 1_000] {
+        let mut miner = MockMiner::connect(addr).await.unwrap();
+        miner.setup().await.unwrap();
+        let open = tokio::time::timeout(Duration::from_millis(wait), miner.open(RIG, 1));
+        open.await.expect("too slow").unwrap();
+        miners.push(miner);
+    }
+}
+
+#[tokio::test]
+async fn a_close_for_a_channel_that_is_gone_leaves_the_connection_alone() {
+    let ctx = sv2_ctx().await;
+    register_rig(&ctx.sellers, RIG, pool_that_closes_channels(9).await).await;
+    let rigs = ctx.sv2_rigs.clone();
+    let addr = spawn_sv2_proxy(ctx).await;
+    let mut miner = MockMiner::connect(addr).await.unwrap();
+    miner.setup().await.unwrap();
+    let (cid, _) = miner.open(RIG, 1).await.unwrap();
+    let close = close_channel_upstream(cid).unwrap();
+    miner.write.write_frame(close).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The pool answers the close with its own.
+    let rig = rigs.get(RIG).await.unwrap();
+    rig.on_upstream_frame(close_channel_upstream(1).unwrap())
+        .await;
+    assert!(rig.inner.lock().await.upstream_alive);
+    miner.open(RIG, 2).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_sv1_miner_is_reconnected_when_an_announced_job_loses_its_extranonce() {
+    let [first, prev] = coinbase_job(7, 1);
+    let [announced, starts] = coinbase_job(7, 2);
+    let change = set_extranonce_prefix(7, vec![0xCC; 8]).unwrap();
+    let frames = vec![first, prev, announced, change, starts];
+    assert!(sv1_jobs_from(frames).await.is_none());
 }

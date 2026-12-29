@@ -624,7 +624,11 @@ fn a_share_is_billed_at_the_easier_of_its_jobs_and_the_current_pool_target() {
     g.set_upstream_target(&up());
     assert_eq!(g.billed(2), diff(up()), "the pool eased it since");
     g.set_upstream_target(&harder_up());
-    assert_eq!(g.billed(99), diff(up()), "unknown: the easiest it may be");
+    assert_eq!(
+        g.billed(99),
+        diff(harder_up()),
+        "unknown: as the pool is now"
+    );
 }
 
 #[test]
@@ -792,4 +796,51 @@ fn an_sv1_miner_and_its_pool_build_the_same_coinbase() {
         assert_eq!(line, notify(coinb1));
     }
     assert!(Sv1Gate::new(&[1], POOL_EXTRANONCE2_MIN - 1, None).is_none());
+}
+
+#[test]
+fn shares_on_jobs_from_before_an_extranonce_change_are_still_proven() {
+    let (mut g, job_id) = sv1_gate();
+    assert!(g.set_extranonce(&[1, 2, 3], POOL_EXTRANONCE2_MIN));
+    let nonce = nonce_where(|h| le_leq(h, &up()));
+    let verdict = g.check(&submit_line(&job_id, nonce));
+    assert!(verdict.measured().is_some(), "{verdict:?}");
+}
+
+#[test]
+fn a_job_without_a_coinbase_is_known_as_such() {
+    let mut g = gate();
+    let mut broken = job(2);
+    broken.coinbase_tx_suffix = vec![0; 3].try_into().unwrap();
+    g.on_extended_job(broken);
+    assert!(!g.follows(2));
+}
+
+#[test]
+fn a_prev_hash_said_twice_changes_nothing() {
+    let mut g = gate();
+    g.on_prev_hash(prev_hash(1));
+    assert!(g.follows(1));
+    let verdict = g.check_extended(&share(1, nonce_where(|h| le_leq(h, &up()))));
+    assert!(verdict.measured().is_some(), "{verdict:?}");
+    // The id with another job is another job.
+    g.on_extended_job(job(1));
+    g.on_prev_hash(prev_hash(1));
+    assert!(g.follows(1));
+}
+
+#[test]
+fn version_bits_the_pool_does_not_allow_are_not_proven() {
+    let mut g = gate();
+    g.set_version_mask(translate::VERSION_ROLLING_MASK);
+    g.on_extended_job(job(2));
+    g.on_prev_hash(prev_hash(2));
+    let mut rolled = share(2, PROVEN_NONCE);
+    rolled.nonce = 1;
+    rolled.version |= 0x0000_2000;
+    g.check_extended(&rolled);
+    assert!(!g.overrolled());
+    rolled.version |= 0x0000_0020;
+    assert!(g.check_extended(&rolled).measured().is_none());
+    assert!(g.overrolled());
 }

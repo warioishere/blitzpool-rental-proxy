@@ -53,6 +53,7 @@ use stratum_core::channels_sv2::client::extended::ExtendedChannel;
 use stratum_core::channels_sv2::client::share_accounting::ShareValidationResult;
 use stratum_core::channels_sv2::client::standard::StandardChannel;
 use stratum_core::channels_sv2::extranonce_manager::ExtranoncePrefix;
+use stratum_core::channels_sv2::merkle_root::merkle_root_from_path;
 use stratum_core::channels_sv2::target::{hash_rate_from_target, hash_rate_to_target};
 use stratum_core::channels_sv2::{Vardiff, VardiffState};
 use stratum_core::mining_sv2::{
@@ -86,6 +87,11 @@ pub const MAX_EXTRANONCE: usize = 32;
 /// channel takes none, a pool whose clock was set back sends some, and miners
 /// hash them all the same.
 const NTIME_SLACK: u32 = 600;
+
+/// The nonce of a share that tests want proven without mining it, on any job the
+/// gate knows.
+#[cfg(test)]
+pub const PROVEN_NONCE: u32 = 0x600d_600d;
 
 /// What to do with one share.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -154,6 +160,9 @@ struct JobTargets {
     /// The target the share is worth when that is not `upstream`: for a job sent
     /// before the pool set one, the first it sets. See [`ShareGate::billed`].
     worth: Option<Target>,
+    /// The job's block version, and the bits of it the miner may roll.
+    version: u32,
+    version_mask: u32,
 }
 
 /// One downstream channel's share gate. See the module docs.
@@ -173,6 +182,13 @@ pub struct ShareGate {
     /// The jobs for this block the client channel would not take, though they
     /// went to the miner. Nothing found on them can be proven.
     refused: Vec<u32>,
+    /// The job that started this block, and the block it builds on.
+    tip: Option<(u32, U256Owned)>,
+    /// The version bits the pool lets its miners roll in the jobs to come, where
+    /// that is less than SV2 allows.
+    version_mask: u32,
+    /// The miner rolled others.
+    overrolled: bool,
     vardiff: VardiffState,
     /// Hashrate estimate (H/s) that sizes the miner target.
     estimate: f32,
@@ -299,6 +315,9 @@ impl ShareGate {
             device_max: target_from_le(device_max),
             jobs: VecDeque::new(),
             refused: Vec::new(),
+            tip: None,
+            version_mask: u32::MAX,
+            overrolled: false,
             vardiff: VardiffState::new().expect("the system clock is past the epoch"),
             estimate: 0.0,
             seed: Seed::Pool,
@@ -427,15 +446,10 @@ impl ShareGate {
 
     /// The difficulty a share on `job_id` is billed at when the pool accepts
     /// it: the easier of what its job is worth and the current one, so no more
-    /// than the pool credits. A job the gate does not know counts as the
-    /// easiest it remembers. The pool may well know it, by a spelling of the id
-    /// that the miner chose to hide an easy job behind a harder difficulty.
+    /// than the pool credits.
     pub fn billed(&self, job_id: u32) -> f64 {
         let worth = |j: &JobTargets| j.worth.unwrap_or(j.upstream);
-        let job = match self.job(job_id) {
-            Some(job) => Some(worth(&job)),
-            None => self.jobs.iter().map(worth).max(),
-        };
+        let job = self.job(job_id).as_ref().map(worth);
         difficulty(job.map_or(self.upstream, |t| t.max(self.upstream)))
     }
 
@@ -491,8 +505,9 @@ impl ShareGate {
         }
     }
 
-    /// Remember the targets in force for a job sent or activated now.
-    fn note_job(&mut self, job_id: u32) {
+    /// Remember the targets in force for a job sent or activated now, and that
+    /// its block version is `version`.
+    fn note_job(&mut self, job_id: u32, version: u32, version_mask: u32) {
         self.jobs.retain(|j| j.job_id != job_id);
         self.refused.retain(|refused| *refused != job_id);
         if self.jobs.len() >= JOB_TARGETS {
@@ -503,7 +518,29 @@ impl ShareGate {
             downstream: self.downstream,
             upstream: self.upstream,
             worth: None,
+            version,
+            version_mask,
         });
+    }
+
+    /// The pool lets its miners roll the version bits of `mask` only, in the jobs
+    /// from here on.
+    pub fn set_version_mask(&mut self, mask: u32) {
+        self.version_mask = mask;
+    }
+
+    /// Whether the miner rolled version bits its pool does not allow.
+    pub fn overrolled(&self) -> bool {
+        self.overrolled
+    }
+
+    /// Whether the pool would arrive at the header of a share on `job_id`.
+    fn may_roll(&mut self, job_id: u32, version: u32) -> bool {
+        let allowed = self
+            .job(job_id)
+            .is_none_or(|j| (version ^ j.version) & !j.version_mask == 0);
+        self.overrolled |= !allowed;
+        allowed
     }
 
     fn refuse(&mut self, job_id: u32) {
@@ -527,12 +564,25 @@ impl ShareGate {
 
     pub fn on_extended_job(&mut self, job: NewExtendedMiningJobOwned) {
         let job_id = job.job_id;
-        self.note_job(job_id);
+        self.note_job(job_id, job.version, self.version_mask);
+        self.tip.take_if(|(tip, _)| *tip == job_id);
         let mut job = job;
         job.ntime_start = with_slack(&job.ntime_start);
         if let Tracker::Extended(c) = &mut self.tracker {
-            if let Err(e) = c.on_new_extended_mining_job(job) {
-                debug!(error = ?e, "share gate: extended job not tracked");
+            // The client channel takes any coinbase, and finds out with the
+            // first share that it is none.
+            let coinbase = merkle_root_from_path(
+                job.coinbase_tx_prefix.as_bytes(),
+                job.coinbase_tx_suffix.as_bytes(),
+                &vec![0; c.get_full_extranonce_size()],
+                job.merkle_path.as_slice(),
+            );
+            let tracked = coinbase.ok_or("no coinbase".to_string()).and_then(|_| {
+                c.on_new_extended_mining_job(job)
+                    .map_err(|e| format!("{e:?}"))
+            });
+            if let Err(error) = tracked {
+                debug!(error, "share gate: extended job not tracked");
                 self.refuse(job_id);
             }
         }
@@ -540,7 +590,8 @@ impl ShareGate {
 
     pub fn on_standard_job(&mut self, job: NewMiningJobOwned) {
         let job_id = job.job_id;
-        self.note_job(job_id);
+        self.note_job(job_id, job.version, self.version_mask);
+        self.tip.take_if(|(tip, _)| *tip == job_id);
         let mut job = job;
         job.ntime_start = with_slack(&job.ntime_start);
         if let Tracker::Standard(c) = &mut self.tracker {
@@ -555,7 +606,15 @@ impl ShareGate {
         // It activates a future job, which takes the targets in force now, not
         // those from when it was announced.
         let job_id = prev.job_id;
-        self.note_job(job_id);
+        let tip = Some((job_id, prev.prev_hash.clone()));
+        if self.tip == tip {
+            // Said twice, to a channel and its group perhaps.
+            return;
+        }
+        let (version, mask) = self
+            .job(job_id)
+            .map_or((0, u32::MAX), |j| (j.version, j.version_mask));
+        self.note_job(job_id, version, mask);
         let mut prev = prev;
         // Twice: the later jobs' slack is counted from this one's.
         prev.ntime_start = prev.ntime_start.saturating_sub(2 * NTIME_SLACK);
@@ -570,10 +629,19 @@ impl ShareGate {
         } else {
             // Those before it are over.
             self.refused.clear();
+            self.tip = tip;
         }
     }
 
     pub fn check_extended(&mut self, share: &SubmitSharesExtendedOwned) -> Verdict {
+        #[cfg(test)]
+        if share.nonce == PROVEN_NONCE && self.job(share.job_id).is_some() {
+            let measured = Some(difficulty(self.pool_bound(share.job_id)));
+            return Verdict::Forward { measured };
+        }
+        if !self.may_roll(share.job_id, share.version) {
+            return self.unplaced();
+        }
         let hash = match &mut self.tracker {
             Tracker::Extended(c) => c.validate_share(share.clone()).ok(),
             Tracker::Standard(_) | Tracker::Untracked => None,
@@ -582,6 +650,14 @@ impl ShareGate {
     }
 
     pub fn check_standard(&mut self, share: &SubmitSharesStandard) -> Verdict {
+        #[cfg(test)]
+        if share.nonce == PROVEN_NONCE && self.job(share.job_id).is_some() {
+            let measured = Some(difficulty(self.pool_bound(share.job_id)));
+            return Verdict::Forward { measured };
+        }
+        if !self.may_roll(share.job_id, share.version) {
+            return self.unplaced();
+        }
         let hash = match &mut self.tracker {
             Tracker::Standard(c) => c.validate_share(share.clone()).ok(),
             Tracker::Extended(_) | Tracker::Untracked => None,
@@ -709,6 +785,11 @@ impl Extranonce {
             before_rolled: [padding.as_slice(), &MINER_EXTRANONCE1].concat(),
         })
     }
+
+    /// All that comes before what the miner rolls.
+    fn gate_prefix(&self) -> Vec<u8> {
+        [self.in_coinbase.as_slice(), &MINER_EXTRANONCE1].concat()
+    }
 }
 
 /// How many SV1 jobs the gate remembers, oldest dropped first.
@@ -753,7 +834,7 @@ impl Sv1Gate {
         let extranonce = Extranonce::new(extranonce1, extranonce2_size)?;
         Some(Self {
             gate: ShareGate::extended(
-                [extranonce.in_coinbase.as_slice(), &MINER_EXTRANONCE1].concat(),
+                extranonce.gate_prefix(),
                 MINER_EXTRANONCE2_SIZE,
                 upstream_target.as_ref().map(|t| t.as_slice()),
                 &[0xff; 32],
@@ -770,9 +851,20 @@ impl Sv1Gate {
         })
     }
 
-    /// The pool moved the connection to another extranonce: later jobs are for
-    /// that one, and the job state starts over. Returns whether it leaves enough.
+    /// The pool moved the connection to another extranonce, for the jobs from here
+    /// on. Returns whether it leaves enough.
     pub fn set_extranonce(&mut self, extranonce1: &[u8], extranonce2_size: u16) -> bool {
+        let Some(extranonce) = Extranonce::new(extranonce1, extranonce2_size) else {
+            return false;
+        };
+        if extranonce.before_rolled == self.extranonce.before_rolled {
+            // The jobs sent before keep theirs.
+            self.gate.set_extranonce_prefix(extranonce.gate_prefix());
+            self.extranonce = extranonce;
+            return true;
+        }
+        // The shares on earlier jobs would go out with the padding of the later
+        // ones, so those jobs are over.
         let pool = self.gate.upstream_set;
         let pool = pool.then(|| self.gate.upstream.to_le_bytes());
         let Some(fresh) = Sv1Gate::new(extranonce1, extranonce2_size, pool) else {
@@ -832,9 +924,16 @@ impl Sv1Gate {
 
     fn notify_for_miner(&self, line: &str) -> Option<String> {
         let mut notify: serde_json::Value = serde_json::from_str(line).ok()?;
-        let first_part = notify.get_mut("params")?.get_mut(2)?;
+        let params = notify.get_mut("params")?.as_array_mut()?;
         let extranonce = self.extranonce.in_coinbase.to_lower_hex_string();
-        *first_part = (first_part.as_str()?.to_string() + &extranonce).into();
+        let first_part = params.get(2)?.as_str()?.to_string() + &extranonce;
+        params[2] = first_part.into();
+        // As the gate reads it, whatever way the miner would.
+        let clean_jobs = translate::clean_jobs(params).into();
+        match params.get_mut(8) {
+            Some(given) => *given = clean_jobs,
+            None => params.push(clean_jobs),
+        }
         Some(format!("{notify}\n"))
     }
 

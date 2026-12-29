@@ -126,13 +126,6 @@ impl AnySession {
         }
     }
 
-    pub fn protocol(&self) -> Protocol {
-        match self {
-            AnySession::Sv1(_) => Protocol::Sv1,
-            AnySession::Sv2(_) => Protocol::Sv2,
-        }
-    }
-
     /// Whether its last miner is gone, and the rig only waits for one to return.
     async fn is_deserted(&self) -> bool {
         match self {
@@ -199,7 +192,10 @@ pub async fn supervise_upstream(session: AnySession, mut died: mpsc::UnboundedRe
     if died.recv().await.is_none() || session.is_deserted().await {
         return;
     }
-    let protocol = session.protocol();
+    let protocol = match &session {
+        AnySession::Sv1(_) => Protocol::Sv1,
+        AnySession::Sv2(_) => Protocol::Sv2,
+    };
     let (routing, pool) = session.upstream().await;
     if let Some(order_id) = routing.order_id() {
         session.orders().note_upstream_drop(order_id);

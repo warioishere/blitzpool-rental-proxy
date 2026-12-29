@@ -127,7 +127,7 @@ const REACHABLE_MS: f64 = 2.0 * 3600.0 * 1000.0;
 /// How far back the hashrate looks that [`REACHABLE_MS`] is judged by.
 const HASHRATE_MS: f64 = 30.0 * 60.0 * 1000.0;
 /// The longest a pool may take to fill a batch before it acknowledges it.
-const BATCH_MS: i64 = 4 * 3600 * 1000;
+const BATCH_MS: i64 = 2 * 3600 * 1000;
 /// How many shares the pool in use must have owed before it can be ending a
 /// rental for underpaying: an earlier one may have run up what is open.
 const DUE_FROM_THIS_POOL: f64 = 3.0;
@@ -170,7 +170,7 @@ struct PoolHealth {
     answers: VecDeque<bool>,
     /// Rejects while more than half of a full window was rejected.
     rejecting: Stretch,
-    /// Shares sent since the pool last answered one.
+    /// Shares sent since the pool last accepted one, less those it rejected.
     unanswered: u64,
     sending: Stretch,
     /// How often the proxy left the pool since it last accepted a share, and
@@ -217,8 +217,15 @@ impl PoolHealth {
         } else {
             self.rejecting.last = Some(now);
         }
-        self.unanswered = 0;
-        self.sending = Stretch::default();
+        if rejected {
+            // The others may still wait for the pool to fill its batch.
+            self.unanswered = self.unanswered.saturating_sub(shares);
+        } else {
+            self.unanswered = 0;
+        }
+        if self.unanswered == 0 {
+            self.sending = Stretch::default();
+        }
         if !rejected {
             self.left = 0;
             self.leaving = Stretch::default();
@@ -277,7 +284,9 @@ impl PoolHealth {
         if self.pool.as_ref() == Some(pool) {
             return;
         }
-        self.pool = Some(pool.clone());
+        if self.pool.replace(pool.clone()).is_none() {
+            return;
+        }
         if !std::mem::replace(&mut self.fresh_start_used, true) {
             self.due = 0.0;
             self.underpaying = Stretch::default();
@@ -290,7 +299,8 @@ impl PoolHealth {
     /// The pool accepted shares worth `work`.
     fn paid(&mut self, work: f64) {
         self.books.paid(work);
-        if !self.books.is_proven() {
+        // Paying just enough to get below the proof each time does not do.
+        if self.books.is_cleared() {
             self.underpaying = Stretch::default();
             self.fresh_start_used = false;
         }
@@ -855,20 +865,16 @@ impl OrderStore {
     }
 
     /// Buffer shares sent to an order's pool (for the accept-ratio); written by
-    /// [`OrderStore::flush`]. Hot-path: in-memory only. As with
-    /// [`OrderStore::note_rejected`], only `proven` ones make the pool owe an
-    /// answer.
-    pub fn add_submitted(&self, id: &str, submitted: u64, proven: bool) {
+    /// [`OrderStore::flush`]. Hot-path: in-memory only.
+    pub fn add_submitted(&self, id: &str, submitted: u64) {
         {
             let mut p = self.pending.lock().unwrap();
             p.entry(id.to_string()).or_default().submitted += submitted;
         }
-        if proven {
-            let mut h = self.health.lock().unwrap();
-            h.entry(id.to_string())
-                .or_default()
-                .sent(submitted, now_ms());
-        }
+        let mut h = self.health.lock().unwrap();
+        h.entry(id.to_string())
+            .or_default()
+            .sent(submitted, now_ms());
     }
 
     /// The rig proved `work` for the order by a share, sent to the pool or not,
@@ -881,16 +887,11 @@ impl OrderStore {
 
     /// Count a share the rental's pool rejected and remember its reason; the
     /// latest one becomes the end detail when a pool rule ends the rental.
-    ///
-    /// Only a share the gate has `proven` says something about the pool. Anyone
-    /// who knows the worker's name can send others, and get them rejected.
-    pub fn note_rejected(&self, id: &str, reason: String, proven: bool) {
-        if proven {
-            let mut h = self.health.lock().unwrap();
-            let e = h.entry(id.to_string()).or_default();
-            e.last_reject = Some(reason);
-            e.answered(1, true, now_ms());
-        }
+    pub fn note_rejected(&self, id: &str, reason: String) {
+        let mut h = self.health.lock().unwrap();
+        let e = h.entry(id.to_string()).or_default();
+        e.last_reject = Some(reason);
+        e.answered(1, true, now_ms());
     }
 
     /// Record that a share for this rental was validated at `at_ms`; see
@@ -974,26 +975,34 @@ impl OrderStore {
         h.entry(id.to_string()).or_default().dropped(now_ms());
     }
 
-    /// Flush buffered accounting to the DB — one UPDATE per order, coalescing all
-    /// the per-share deltas accumulated since the last flush. A no-op if nothing
-    /// is buffered. Never holds the buffer lock across the DB await. What could
-    /// not be written goes back into the buffer for the next flush.
-    ///
-    /// Returns whether all work buffered before the call is in the database.
+    /// Persist the buffered accounting, all of it or none. Returns `false` when
+    /// it could not be written; it stays buffered for the next call then.
     pub async fn flush(&self) -> bool {
         let _flushing = self.flushing.lock().await;
-        let drained: Vec<(String, WorkDelta)> = {
-            let mut p = self.pending.lock().unwrap();
-            if p.is_empty() {
-                return true;
-            }
-            std::mem::take(&mut *p).into_iter().collect()
+        let drained = std::mem::take(&mut *self.pending.lock().unwrap());
+        if drained.is_empty() {
+            return true;
+        }
+        let Err(e) = self.book(&drained).await else {
+            return true;
         };
-        let mut booked = true;
+        warn!(orders = drained.len(), error = %e, "booking delivered work failed; retrying at the next flush");
+        let mut p = self.pending.lock().unwrap();
         for (id, d) in drained {
+            let back = p.entry(id).or_default();
+            back.work += d.work;
+            back.accepted += d.accepted;
+            back.submitted += d.submitted;
+        }
+        false
+    }
+
+    async fn book(&self, deltas: &HashMap<String, WorkDelta>) -> sqlx::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for (id, d) in deltas {
             let accepted = d.accepted as i64;
             let submitted = d.submitted as i64;
-            let res = sqlx::query!(
+            sqlx::query!(
                 "UPDATE orders SET delivered_work = delivered_work + ?, \
                  accepted_shares = accepted_shares + ?, \
                  submitted_shares = submitted_shares + ? WHERE id = ?",
@@ -1002,19 +1011,10 @@ impl OrderStore {
                 submitted,
                 id
             )
-            .execute(&self.pool)
-            .await;
-            if let Err(e) = res {
-                booked = false;
-                warn!(order = %id, error = %e, "booking delivered work failed; retrying at the next flush");
-                let mut p = self.pending.lock().unwrap();
-                let back = p.entry(id).or_default();
-                back.work += d.work;
-                back.accepted += d.accepted;
-                back.submitted += d.submitted;
-            }
+            .execute(&mut *tx)
+            .await?;
         }
-        booked
+        tx.commit().await
     }
 
     /// [`OrderStore::list`], as bills may be made of it. Until the shares its
@@ -1252,7 +1252,7 @@ mod tests {
             .create("wp".into(), target(), Some(target()), 0, 2.0, 50.0)
             .await
             .unwrap();
-        store.add_submitted(&o.id, 3, true);
+        store.add_submitted(&o.id, 3);
         store.add_work(&o.id, 7.0, 2);
         store.flush().await;
         let pool = UpstreamTarget {
@@ -1286,13 +1286,13 @@ mod tests {
     /// `shares` rejects from the order's pool.
     fn reject(store: &OrderStore, id: &str, shares: usize) {
         for _ in 0..shares {
-            store.add_submitted(id, 1, true);
-            store.note_rejected(id, "Stale (21)".into(), true);
+            store.add_submitted(id, 1);
+            store.note_rejected(id, "Stale (21)".into());
         }
     }
 
     fn accept(store: &OrderStore, id: &str, shares: u64) {
-        store.add_submitted(id, shares, true);
+        store.add_submitted(id, shares);
         store.add_work(id, shares as f64, shares);
     }
 
@@ -1365,7 +1365,7 @@ mod tests {
             .await
             .unwrap();
         store.add_work(&o.id, 7.0, 1);
-        store.add_submitted(&o.id, 2, true);
+        store.add_submitted(&o.id, 2);
         store.note_share(&o.id, 5);
 
         let rename = |from: &str, to: &str| format!("ALTER TABLE {from} RENAME TO {to}");
@@ -1402,7 +1402,7 @@ mod tests {
         store.cancel(&o.id).await.unwrap().unwrap();
         // The miner's last shares, before it reconnects.
         store.note_share(&o.id, 5);
-        store.note_rejected(&o.id, "stale".into(), true);
+        store.note_rejected(&o.id, "stale".into());
         store.take_finished(now_ms()).await;
         assert!(store.last_share.lock().unwrap().is_empty());
         assert!(store.health.lock().unwrap().is_empty());
@@ -1737,6 +1737,7 @@ mod tests {
         let store = OrderStore::new(crate::db::test_pool().await);
         let t = now_ms();
         let id = order(&store, "w1").await;
+        mine(&store, &id, (t, 1), 0, |h, _| h.moved_to(&target()));
         prove(&store, &id, (t, 25), 0);
         // The fallback takes over, at a share an hour: none for a while.
         let fallback = UpstreamTarget {
@@ -1782,6 +1783,7 @@ mod tests {
         let t = now_ms();
         let id = order(&store, "w1").await;
         mine(&store, &id, (t, 75), 1, |h, now| {
+            h.moved_to(&target());
             h.proven(1_000.0, 1_000.0, now)
         });
         assert!(ended_at(&store, t).await.is_empty());
@@ -1797,19 +1799,6 @@ mod tests {
             let end = h.refuses_work(1);
             assert!(end.is_none(), "{end:?}");
         });
-    }
-
-    #[tokio::test]
-    async fn junk_neither_ends_a_rental_nor_shields_its_pool() {
-        let store = OrderStore::new(crate::db::test_pool().await);
-        let id = order(&store, "w1").await;
-        accept(&store, &id, 1);
-        for _ in 0..1_000 {
-            store.add_submitted(&id, 1, false);
-            store.note_rejected(&id, "job not found".into(), false);
-        }
-        let h = store.health.lock().unwrap().get(&id).cloned().unwrap();
-        assert_eq!((h.unanswered, h.answers.len()), (0, 1));
     }
 
     #[tokio::test]
@@ -1846,6 +1835,20 @@ mod tests {
         assert_eq!(store.as_billed(read, &closing).status, OrderStatus::Active);
         let now = store.get_billed(&id).await.unwrap().unwrap();
         assert_eq!((now.status, now.accepted_shares), (OrderStatus::Ended, 1));
+    }
+
+    #[tokio::test]
+    async fn a_reject_says_nothing_about_the_rest_of_a_batch() {
+        let store = OrderStore::new(crate::db::test_pool().await);
+        let t = now_ms();
+        let id = order(&store, "w1").await;
+        mine(&store, &id, (t, 90), 1, |h, now| {
+            h.proven(1_000.0, 1_000.0, now);
+        });
+        mine(&store, &id, (t + 90 * MINUTE, 1), 0, |h, now| {
+            h.answered(1, true, now)
+        });
+        assert!(ended_at(&store, t).await.is_empty());
     }
 
     #[tokio::test]
@@ -2038,7 +2041,7 @@ mod tests {
             .unwrap();
         store.add_work(&o.id, 2.5, 2);
         store.add_work(&o.id, 1.5, 1);
-        store.add_submitted(&o.id, 4, true);
+        store.add_submitted(&o.id, 4);
         store.flush().await;
         let got = store.get(&o.id).await.unwrap().unwrap();
         assert!((got.delivered_work - 4.0).abs() < 1e-9);
@@ -2077,7 +2080,7 @@ mod tests {
             .await
             .unwrap();
         store.add_work(&o.id, 3.0, 2);
-        store.add_submitted(&o.id, 5, true);
+        store.add_submitted(&o.id, 5);
         // Buffered — not yet in the DB.
         let before = store.get(&o.id).await.unwrap().unwrap();
         assert_eq!(before.delivered_work, 0.0);
