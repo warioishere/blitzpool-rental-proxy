@@ -118,8 +118,9 @@ pub(super) fn open_success_downstream(
     Ok(wire::frame_from(AnyMessageOwned::Mining(msg)))
 }
 
+#[cfg(test)]
 pub(super) fn set_extranonce_prefix(channel_id: u32, prefix: Vec<u8>) -> anyhow::Result<Sv2Frame> {
-    let m = SetExtranoncePrefixOwned {
+    let m = mining::SetExtranoncePrefixOwned {
         channel_id,
         extranonce_prefix: B032Owned::try_from(prefix).map_err(|_| anyhow!("bad extranonce"))?,
     };

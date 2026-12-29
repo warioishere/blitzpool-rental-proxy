@@ -14,5 +14,5 @@ pub mod wire;
 /// The proxy's SV2 Noise authority keypair.
 pub mod keys;
 
-/// The SV2 downstream relay (full proxy with a swappable upstream).
+/// The SV2 downstream relay.
 pub mod relay;

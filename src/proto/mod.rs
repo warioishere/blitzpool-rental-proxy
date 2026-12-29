@@ -2,7 +2,7 @@
 
 //! Stratum protocol handling. The proxy core (session, routing, control,
 //! accounting) is protocol-agnostic; each relay drives one downstream miner
-//! connection with a swappable upstream client.
+//! connection and its upstream client.
 //!
 //! - [`sv1`] codec + [`relay`]: Stratum V1 miners.
 //! - [`sv2`]: Stratum V2 miners (Noise transport, channel relay).

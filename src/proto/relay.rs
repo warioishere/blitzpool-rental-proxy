@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Per-connection SV1 relay with a swappable upstream.
+//! Per-connection SV1 relay.
 //!
 //! Full-proxy model: the proxy drives the upstream handshake itself
 //! (`configure`→`subscribe`→`authorize`; no `authorize` on the bootstrap pool)
@@ -149,7 +149,6 @@ struct Inner {
     next_request_id: u32,
     delivery: Delivery,
     routing: Routing,
-    default_target: UpstreamTarget,
     /// The version bits the active upstream lets the miner roll, and those the
     /// miner was last told; `None` when it never sent a `mining.configure`.
     version_mask: u32,
@@ -276,11 +275,6 @@ fn parse_submit(msg: &RpcMessage) -> Option<client_to_server::Submit> {
 pub struct Session {
     to_miner: Tx,
     inner: Mutex<Inner>,
-    /// Serializes upstream swaps so two concurrent switches (e.g. an API rent and
-    /// the expiry revert) can't interleave their connect/install and leave
-    /// `active` pointing at one upstream while `routing` describes another. Always
-    /// taken before `inner`, never the reverse, so it can't deadlock.
-    switch: Mutex<()>,
     /// An upstream reader sends its generation here when its read loop ends on a
     /// dropped pool; the supervisor task reconnects / fails over to the fallback.
     died_tx: mpsc::UnboundedSender<u64>,
@@ -295,7 +289,7 @@ pub struct Session {
 }
 
 impl Session {
-    /// Switch this session's hashrate to `target` (a rental starts).
+    /// Switch onto `target`, a pool of the rental `order_id`.
     pub async fn switch_to(
         self: &Arc<Self>,
         order_id: String,
@@ -325,39 +319,23 @@ impl Session {
         (i.active.generation == generation).then(|| i.routing.clone())
     }
 
-    /// Switch back to the seller's default upstream (a rental ends).
-    ///
-    /// A session still on its bootstrap handshake has no default upstream yet
-    /// and nothing to restore: the caller reconnects the miner, and the fresh
-    /// handshake fetches a new extranonce.
-    pub async fn revert(self: &Arc<Self>) -> anyhow::Result<()> {
-        let default = {
-            let i = self.inner.lock().await;
-            if i.logged_in_as.is_none() {
-                return Ok(());
-            }
-            i.default_target.clone()
-        };
-        self.swap_upstream(default, Routing::Idle).await
-    }
-
     /// Drop the miner connection so it reconnects and re-resolves its upstream
     /// from current state. The caller must persist the new state (store/order)
-    /// BEFORE calling this. Preferred over a live swap for operator-initiated
-    /// changes — a fresh handshake hands the miner the new pool's
-    /// extranonce/difficulty cleanly instead of relying on a live re-point.
+    /// BEFORE calling this. A fresh handshake hands the miner the new pool's
+    /// extranonce and difficulty cleanly.
     pub fn force_reconnect(&self) {
         self.reconnect.notify_one();
     }
 
-    /// Set the seller's configured default upstream and use it now (the miner
-    /// is idle). Applied when an extranonce-capable miner authorizes on a
-    /// connection that is not already its rig's idle pool logged in as it.
-    pub async fn set_default(self: &Arc<Self>, target: UpstreamTarget) -> anyhow::Result<()> {
-        {
-            self.inner.lock().await.default_target = target.clone();
-        }
+    /// Switch onto the seller's idle pool: an extranonce-capable miner names its
+    /// worker on a connection that is not that pool's, logged in as it.
+    async fn switch_to_idle(self: &Arc<Self>, target: UpstreamTarget) -> anyhow::Result<()> {
         self.swap_upstream(target, Routing::Idle).await
+    }
+
+    /// Whether the upstream is logged in as the miner's worker.
+    pub async fn is_logged_in(&self) -> bool {
+        self.inner.lock().await.logged_in_as.is_some()
     }
 
     /// Current upstream this session relays to (idle pool or rented target).
@@ -383,9 +361,6 @@ impl Session {
         target: UpstreamTarget,
         routing: Routing,
     ) -> anyhow::Result<()> {
-        // Hold the switch lock for the whole swap so concurrent switches run
-        // strictly one after another (the last to acquire wins). Released on return.
-        let _switch = self.switch.lock().await;
         // Snapshot what the handshake needs without holding the lock across IO.
         let (capable, generation, label) = {
             let mut i = self.inner.lock().await;
@@ -407,14 +382,6 @@ impl Session {
         self.install_raw(raw, generation, target.clone(), routing, capable)
             .await;
         self.inner.lock().await.logged_in_as = Some(user_identity);
-        if !capable {
-            // Left connected, this miner would keep building on an extranonce1
-            // the new upstream does not know, and the pool would reject every
-            // share. It cannot be told mid-session, so drop it and let it come
-            // back.
-            warn!(upstream = %target.url, "miner not extranonce-capable; reconnecting it onto the new upstream");
-            self.force_reconnect();
-        }
         info!(upstream = %target.url, generation, capable, "upstream switched");
         Ok(())
     }
@@ -727,27 +694,14 @@ async fn connect_sv2_translate(
     use crate::proto::sv2::relay::{open_on, probe_sv2, ProbeFailure};
     let (mut read, mut write) = probe_sv2(target).await.map_err(ProbeFailure::into_error)?;
     let spec = translate_open_spec();
-    // This is the ONLY channel on a freshly-connected upstream, so no earlier
-    // channel exists whose job/prev-hash could arrive before this success —
-    // anything buffered here really is unexpected, unlike in the multi-channel
-    // re-open loop. Say so instead of dropping it in silence.
-    let mut unexpected = Vec::new();
     let info = open_on(
         &mut read,
         &mut write,
         &spec,
         spec.request_id(),
         user_identity,
-        &mut unexpected,
     )
     .await?;
-    if !unexpected.is_empty() {
-        warn!(
-            frames = unexpected.len(),
-            upstream = %target.url,
-            "sv2 translate open: unexpected frames before OpenSuccess; dropped"
-        );
-    }
     let extranonce1 = info.extranonce_prefix.to_lower_hex_string();
     let initial_diff = translate::difficulty_from_target(&info.target);
     Ok(RawUpstream::Sv2(Box::new(Sv2RawUpstream {
@@ -758,6 +712,14 @@ async fn connect_sv2_translate(
         extranonce2_size: info.extranonce_size as u32,
         initial_diff,
     })))
+}
+
+/// Whether `target` takes the connection of an SV1 miner that logs in as
+/// `account`.
+pub(crate) async fn try_pool(target: &UpstreamTarget, account: &str) -> anyhow::Result<()> {
+    connect_raw(target, UpstreamLogin::Worker(account))
+        .await
+        .map(drop)
 }
 
 impl Session {
@@ -1328,7 +1290,6 @@ pub async fn handle_seller_miner(
     let (placeholder_to_up, _placeholder_rx) = mpsc::unbounded_channel::<String>();
     let session = Arc::new(Session {
         to_miner: to_miner.clone(),
-        switch: Mutex::new(()),
         died_tx,
         orders: orders.clone(),
         reconnect: tokio::sync::Notify::new(),
@@ -1345,7 +1306,6 @@ pub async fn handle_seller_miner(
             next_request_id: FIRST_REQUEST_ID,
             delivery: Delivery::new(),
             routing: Routing::Idle,
-            default_target: handshake_target.clone(),
             version_mask: translate::VERSION_ROLLING_MASK,
             version_told: None,
             extranonce_capable: false,
@@ -1362,7 +1322,7 @@ pub async fn handle_seller_miner(
         }),
     });
 
-    // Install the bootstrap upstream as `active` (spawns its reader/writer inside
+    // Install the handshake's upstream as `active` (spawns its reader/writer inside
     // the session lock so the generation is visible first; sets extranonce1/2 for
     // the subscribe reply and stashes whatever set_difficulty/notify prelude the
     // handshake brought).
@@ -1542,8 +1502,7 @@ pub async fn handle_seller_miner(
                             } else {
                                 // A switch is needed. The miner sends
                                 // mining.extranonce.subscribe only AFTER it receives
-                                // the authorize result (which the upstream is
-                                // delivering now), so wait briefly for it before
+                                // the authorize result, so wait briefly for it before
                                 // choosing a live switch vs a reconnect.
                                 if !session.inner.lock().await.extranonce_capable {
                                     let deadline = Instant::now() + EXTRANONCE_GRACE;
@@ -1578,7 +1537,7 @@ pub async fn handle_seller_miner(
                                     // Live switch: the miner takes a set_extranonce.
                                     let res = match &want {
                                         ReconnectHint::Order(id) => session.switch_to_order(id.clone()).await,
-                                        ReconnectHint::Pool { pool, .. } => session.set_default(pool.clone()).await,
+                                        ReconnectHint::Pool { pool, .. } => session.switch_to_idle(pool.clone()).await,
                                     };
                                     match res {
                                         Ok(()) => {
@@ -1696,7 +1655,6 @@ mod tests {
         let (to_up, up_rx) = mpsc::unbounded_channel::<String>();
         let session = Arc::new(Session {
             to_miner,
-            switch: Mutex::new(()),
             died_tx,
             orders: crate::orders::OrderStore::new(crate::db::test_pool().await),
             reconnect: tokio::sync::Notify::new(),
@@ -1713,7 +1671,6 @@ mod tests {
                 next_request_id: FIRST_REQUEST_ID,
                 delivery: Delivery::new(),
                 routing: Routing::Idle,
-                default_target: target.clone(),
                 version_mask: translate::VERSION_ROLLING_MASK,
                 version_told: None,
                 extranonce_capable: true,
@@ -1844,24 +1801,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_upstream_that_comes_back_reconnects_an_extranonce_capable_miner() {
-        // After its pool connection drops, the supervisor re-establishes the
-        // upstream and then drops the miner, even one that would accept a live
-        // `mining.set_extranonce`: recovery gives every miner a fresh handshake.
-        let pool = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = pool.local_addr().unwrap();
-        tokio::spawn(mock_sv1_pool(
-            pool,
-            Sv1Pool::Idle {
-                extranonce1: "aaaa",
-            },
-        ));
-        let target = UpstreamTarget {
-            url: addr.to_string(),
-            user: "acctA".into(),
-            password: "x".into(),
-            authority_pubkey: None,
-        };
+    async fn a_pool_that_comes_back_reconnects_an_extranonce_capable_miner() {
+        // The miner stays until a pool takes it again, and is dropped then, even
+        // one that would accept a live `mining.set_extranonce`: recovery gives
+        // every miner a fresh handshake.
+        use crate::probe::tests::{sv1_pool, switchable};
+        let (target, up) = switchable(&sv1_pool(Sv1Pool::Silent).await).await;
+        up.store(true, std::sync::atomic::Ordering::SeqCst);
         let (died_tx, died_rx) = mpsc::unbounded_channel();
         let session = idle_session_on(&target, died_tx.clone()).await;
         tokio::spawn(crate::control::supervise_upstream(
@@ -1870,15 +1816,15 @@ mod tests {
         ));
 
         // The generation-0 reader reports its pool connection gone.
+        up.store(false, std::sync::atomic::Ordering::SeqCst);
         died_tx.send(0).unwrap();
 
+        let early = tokio::time::timeout(Duration::from_secs(1), session.reconnect.notified());
+        assert!(early.await.is_err(), "the pool is still down");
+        up.store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::time::timeout(Duration::from_secs(5), session.reconnect.notified())
             .await
-            .expect("miner reconnected after the upstream came back");
-        assert!(
-            session.inner.lock().await.active.generation > 0,
-            "the upstream was re-established before the reconnect"
-        );
+            .expect("miner reconnected after the pool came back");
     }
 }
 
@@ -3345,9 +3291,8 @@ pub(crate) mod sv2_translate_tests {
             sellers: crate::store::SellerStore::new(db.clone()),
             orders: orders.clone(),
         };
-        // Rig idle = the bootstrap pool: the authorize moves the miner onto a
-        // connection to it that is logged in as the worker. The rental then
-        // switches to the SV2 buyer pool (the combo-3 path).
+        // The authorize moves the miner from the bootstrap pool onto the rental's
+        // SV2 pool (the combo-3 path).
         ctx.sellers
             .set(
                 "bc1qSELLER.rig1".into(),
@@ -3356,6 +3301,17 @@ pub(crate) mod sv2_translate_tests {
                     ..Default::default()
                 },
             )
+            .await
+            .unwrap();
+
+        let sv2_target = UpstreamTarget {
+            url: sv2_addr.to_string(),
+            user: "acctBuyer".into(),
+            password: String::new(),
+            authority_pubkey: None,
+        };
+        orders
+            .create("bc1qSELLER.rig1".into(), sv2_target, None, 0, 0.0, 0.0)
             .await
             .unwrap();
 
@@ -3389,42 +3345,6 @@ pub(crate) mod sv2_translate_tests {
             json!(true),
             "authorize accepted"
         );
-        // The move onto the idle pool is done once its extranonce arrives; a
-        // rental switched in before that would be overtaken by it.
-        let idle_en = tokio::time::timeout(
-            Duration::from_secs(5),
-            miner.read_method("mining.set_extranonce"),
-        )
-        .await
-        .expect("miner gets set_extranonce for its idle pool");
-        assert_eq!(idle_en.as_array().unwrap()[0], json!("deadbeef"));
-
-        // Rent: switch the session onto the SV2 buyer pool (translation).
-        let sess = loop {
-            if let Some(s) = registry.get_all("bc1qSELLER.rig1").await.into_iter().next() {
-                break s;
-            }
-            tokio::task::yield_now().await;
-        };
-        let sv2_target = UpstreamTarget {
-            url: sv2_addr.to_string(),
-            user: "acctBuyer".into(),
-            password: String::new(),
-            authority_pubkey: None,
-        };
-        let order = orders
-            .create(
-                "bc1qSELLER.rig1".into(),
-                sv2_target.clone(),
-                None,
-                0,
-                0.0,
-                0.0,
-            )
-            .await
-            .unwrap();
-        sess.switch_to(order.id.clone(), sv2_target).await.unwrap();
-
         // The miner is re-pointed: new extranonce (the SV2 channel prefix) + a
         // translated job built from the SV2 future job + prev-hash.
         let set_en = tokio::time::timeout(
@@ -3469,7 +3389,7 @@ pub(crate) mod sv2_translate_tests {
         );
 
         // Accounting credited the rental (diff-weighted delivered work).
-        let st = sess.status().await;
+        let st = registry.aggregated_status("bc1qSELLER.rig1").await.unwrap();
         assert_eq!(st.routing, "rented");
         assert!(st.accepted_shares >= 1, "accepted share counted");
         assert!(st.delivered_work > 0.0, "delivered work credited");

@@ -35,7 +35,6 @@ much each buyer received (→ billing). The operator takes a margin.
 seller miners ──▶  [ this proxy ]  ──▶  upstream pool
                     per-session:        (default pool when idle,
                      downstream conn     buyer target when rented)
-                     + SWAPPABLE upstream
                      + share window (hashrate)
                     control API  ◀── web UI (orders, pool switch, config)
 ```
@@ -49,9 +48,9 @@ Protocol-agnostic core:
   the basis for billing (buyers) and payout (sellers).
 
 Protocol handling (`src/proto/`): an SV1 relay and an SV2 relay, each driving
-one miner connection with a **swappable upstream**, plus `translate`, which
-bridges the two protocols in both directions. SV1 and SV2 miners share one
-port; the first byte of each connection decides which relay serves it.
+one miner connection, plus `translate`, which bridges the two protocols in both
+directions. SV1 and SV2 miners share one port; the first byte of each
+connection decides which relay serves it.
 
 ### The one hard problem: switching upstream
 

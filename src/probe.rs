@@ -248,18 +248,10 @@ async fn sv2_first_job(
     identity: &str,
     deadline: Instant,
 ) -> Result<PoolJob, PoolRefusal> {
-    let mut frames = Vec::new();
     let spec = crate::proto::relay::translate_open_spec();
     let open = tokio::time::timeout(
         left(deadline, POOL_TIMEOUT),
-        open_on(
-            &mut read,
-            &mut write,
-            &spec,
-            spec.request_id(),
-            identity,
-            &mut frames,
-        ),
+        open_on(&mut read, &mut write, &spec, spec.request_id(), identity),
     )
     .await;
     match open {
@@ -280,14 +272,10 @@ async fn sv2_first_job(
     let wait = async {
         let mut job: Option<mining::NewExtendedMiningJobOwned> = None;
         let mut prev: Option<mining::SetNewPrevHashOwned> = None;
-        let mut pending = frames.into_iter();
         loop {
-            let mut f = match pending.next() {
-                Some(f) => f,
-                None => match read.read_frame().await {
-                    Ok(frame) => frame,
-                    Err(e) => return Err(format!("{e:?}")),
-                },
+            let mut f = match read.read_frame().await {
+                Ok(frame) => frame,
+                Err(e) => return Err(format!("{e:?}")),
             };
             if let Some(j) = parse_new_extended_job(&mut f) {
                 job = Some(j);

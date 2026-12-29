@@ -3,7 +3,6 @@
 
 use super::*;
 use serde_json::json;
-use std::collections::HashSet;
 use stratum_core::binary_sv2::{B032Owned, B064KOwned, Seq0255Owned, Sv2OptionOwned};
 use stratum_core::mining_sv2::{
     NewExtendedMiningJobOwned, SetNewPrevHashOwned, SubmitSharesExtendedOwned, SubmitSharesSuccess,
@@ -452,176 +451,20 @@ impl MockMiner {
             info.extranonce_prefix,
         ))
     }
-
-    /// Collect the downstream channel ids that receive a `NewExtendedMiningJob`,
-    /// until `want` distinct ids have been seen or `within` elapses. Returns
-    /// whatever was collected — the caller asserts, so a missing job fails the
-    /// test with the set it did see instead of hanging.
-    async fn channels_with_a_job(
-        &mut self,
-        want: usize,
-        within: std::time::Duration,
-    ) -> HashSet<u32> {
-        let mut seen = HashSet::new();
-        for mut f in std::mem::take(&mut self.stash) {
-            if wire::msg_type(&f) == mining::MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB {
-                if let Some(job) = parse_new_extended_job(&mut f) {
-                    seen.insert(job.channel_id);
-                }
-            }
-        }
-        let _ = tokio::time::timeout(within, async {
-            while seen.len() < want {
-                let Ok(mut f) = read_one(&mut self.read).await else {
-                    break;
-                };
-                if wire::msg_type(&f) == mining::MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB {
-                    if let Some(job) = parse_new_extended_job(&mut f) {
-                        seen.insert(job.channel_id);
-                    }
-                }
-            }
-        })
-        .await;
-        seen
-    }
-
-    /// Read until SetExtranoncePrefix; returns `(channel_id, prefix)`.
-    async fn read_until_set_extranonce(&mut self) -> anyhow::Result<(u32, Vec<u8>)> {
-        loop {
-            let mut f = read_one(&mut self.read).await?;
-            if wire::msg_type(&f) == mining::MESSAGE_TYPE_SET_EXTRANONCE_PREFIX {
-                let mt = wire::msg_type(&f);
-                let payload = f.payload();
-                if let Ok(Mining::SetExtranoncePrefix(m)) = Mining::try_from((mt, payload)) {
-                    return Ok((m.channel_id, m.extranonce_prefix.as_bytes().to_vec()));
-                }
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn relay_forwards_open_share_and_switches_upstream() {
-    // Mock pools A (cid 7, prefix AA) and B (cid 99, prefix BB).
-    let pool_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let a_addr = pool_a.local_addr().unwrap();
-    let pool_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let b_addr = pool_b.local_addr().unwrap();
-    let (a_tx, mut a_rx) = mpsc::unbounded_channel::<u32>();
-    let (b_tx, mut b_rx) = mpsc::unbounded_channel::<u32>();
-    tokio::spawn(mock_pool(
-        pool_a,
-        vec![0xAA; 8],
-        7,
-        NoiseKeys::generate(),
-        a_tx,
-    ));
-    tokio::spawn(mock_pool(
-        pool_b,
-        vec![0xBB; 8],
-        99,
-        NoiseKeys::generate(),
-        b_tx,
-    ));
-
-    // Proxy: default upstream = pool A.
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
-    let registry = crate::registry::Registry::new();
-    let pool = crate::db::test_pool().await;
-    let ctx = ProxyContext {
-        default_target: None,
-        registry: registry.clone(),
-        sv2_rigs: Default::default(),
-        sellers: crate::store::SellerStore::new(pool.clone()),
-        orders: crate::orders::OrderStore::new(pool.clone()),
-    };
-    register_rig(
-        &ctx.sellers,
-        "bc1qSELLER.rig1",
-        ext_target(&a_addr.to_string(), "acctA"),
-    )
-    .await;
-    let keys = NoiseKeys::generate();
-    tokio::spawn(async move {
-        let (sock, peer) = proxy.accept().await.unwrap();
-        let _ = handle_seller_miner_sv2(sock, peer.to_string(), ctx, keys).await;
-    });
-
-    // Miner connects + opens → lands on pool A.
-    let mut miner = MockMiner::connect(proxy_addr).await.unwrap();
-    miner.setup().await.unwrap();
-    let (down_cid, prefix1) = miner.open("bc1qSELLER.rig1", 1).await.unwrap();
-    assert_eq!(prefix1, vec![0xAA; 8], "idle → seller default pool A");
-
-    // Submit → reaches pool A; success comes back on the stable downstream cid.
-    miner.submit(down_cid, 0).await.unwrap();
-    assert_eq!(a_rx.recv().await.unwrap(), 7, "submit reached pool A");
-    let ok_cid = miner
-        .read_until_cid(mining::MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS)
-        .await
-        .unwrap();
-    assert_eq!(
-        ok_cid, down_cid,
-        "success remapped to downstream channel id"
-    );
-
-    // Rent: switch the session to pool B.
-    let sess = loop {
-        if let Some(s) = registry.get_all("bc1qSELLER.rig1").await.into_iter().next() {
-            break s;
-        }
-        tokio::task::yield_now().await;
-    };
-    sess.switch_to("o1".to_string(), ext_target(&b_addr.to_string(), "acctB"))
-        .await
-        .unwrap();
-
-    // Miner is re-pointed to pool B (new extranonce prefix), same channel id.
-    let (re_cid, prefix2) = miner.read_until_set_extranonce().await.unwrap();
-    assert_eq!(prefix2, vec![0xBB; 8], "rented → buyer pool B");
-    assert_eq!(re_cid, down_cid, "re-point keeps the downstream channel id");
-
-    // Submit again → now reaches pool B; the proxy rewrote down cid → pool B's 99.
-    miner.submit(down_cid, 1).await.unwrap();
-    assert_eq!(
-        b_rx.recv().await.unwrap(),
-        99,
-        "submit reached pool B (cid remapped)"
-    );
-    let ok_cid2 = miner
-        .read_until_cid(mining::MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS)
-        .await
-        .unwrap();
-    assert_eq!(
-        ok_cid2, down_cid,
-        "success still on stable downstream channel id"
-    );
 }
 
 #[tokio::test]
 async fn relay_supports_multiple_channels_on_one_connection() {
-    // Pool A assigns cids 7, 8; pool B assigns 99, 100.
+    // The pool assigns cids 7, 8.
     let pool_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a_addr = pool_a.local_addr().unwrap();
-    let pool_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let b_addr = pool_b.local_addr().unwrap();
     let (a_tx, mut a_rx) = mpsc::unbounded_channel::<u32>();
-    let (b_tx, mut b_rx) = mpsc::unbounded_channel::<u32>();
     tokio::spawn(mock_pool(
         pool_a,
         vec![0xAA; 8],
         7,
         NoiseKeys::generate(),
         a_tx,
-    ));
-    tokio::spawn(mock_pool(
-        pool_b,
-        vec![0xBB; 8],
-        99,
-        NoiseKeys::generate(),
-        b_tx,
     ));
 
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -660,37 +503,6 @@ async fn relay_supports_multiple_channels_on_one_connection() {
     let mut seen = vec![a_rx.recv().await.unwrap(), a_rx.recv().await.unwrap()];
     seen.sort_unstable();
     assert_eq!(seen, vec![7, 8], "both channels' submits reached pool A");
-
-    // Switch both channels to pool B.
-    let sess = loop {
-        if let Some(s) = registry.get_all("bc1qSELLER.rig1").await.into_iter().next() {
-            break s;
-        }
-        tokio::task::yield_now().await;
-    };
-    sess.switch_to("o1".to_string(), ext_target(&b_addr.to_string(), "acctB"))
-        .await
-        .unwrap();
-
-    // Both channels are re-pointed (two SetExtranoncePrefix, same down cids).
-    let (rc1, _) = miner.read_until_set_extranonce().await.unwrap();
-    let (rc2, _) = miner.read_until_set_extranonce().await.unwrap();
-    let mut repointed = vec![rc1, rc2];
-    repointed.sort_unstable();
-    let mut expected = vec![cid1, cid2];
-    expected.sort_unstable();
-    assert_eq!(repointed, expected, "both channels re-pointed, ids stable");
-
-    // Submit on both → reach pool B on its distinct cids.
-    miner.submit(cid1, 1).await.unwrap();
-    miner.submit(cid2, 1).await.unwrap();
-    let mut seen_b = vec![b_rx.recv().await.unwrap(), b_rx.recv().await.unwrap()];
-    seen_b.sort_unstable();
-    assert_eq!(
-        seen_b,
-        vec![99, 100],
-        "both channels' submits reached pool B"
-    );
 }
 
 #[tokio::test]
@@ -799,185 +611,6 @@ async fn mock_pool_stall(
         }
     }
     Ok(())
-}
-
-#[tokio::test]
-async fn switch_abandons_pending_open_with_error() {
-    // Pool A completes the first open then stalls the second; pool B normal.
-    let pool_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let a_addr = pool_a.local_addr().unwrap();
-    let pool_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let b_addr = pool_b.local_addr().unwrap();
-    let (ign_tx, mut ign_rx) = mpsc::unbounded_channel::<u32>();
-    let (b_tx, _b_rx) = mpsc::unbounded_channel::<u32>();
-    tokio::spawn(mock_pool_stall(pool_a, NoiseKeys::generate(), ign_tx));
-    tokio::spawn(mock_pool(
-        pool_b,
-        vec![0xBB; 8],
-        99,
-        NoiseKeys::generate(),
-        b_tx,
-    ));
-
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
-    let registry = crate::registry::Registry::new();
-    let pool = crate::db::test_pool().await;
-    let ctx = ProxyContext {
-        default_target: None,
-        registry: registry.clone(),
-        sv2_rigs: Default::default(),
-        sellers: crate::store::SellerStore::new(pool.clone()),
-        orders: crate::orders::OrderStore::new(pool.clone()),
-    };
-    register_rig(
-        &ctx.sellers,
-        "bc1qSELLER.rig1",
-        ext_target(&a_addr.to_string(), "acctA"),
-    )
-    .await;
-    let keys = NoiseKeys::generate();
-    tokio::spawn(async move {
-        let (sock, peer) = proxy.accept().await.unwrap();
-        let _ = handle_seller_miner_sv2(sock, peer.to_string(), ctx, keys).await;
-    });
-
-    let mut miner = MockMiner::connect(proxy_addr).await.unwrap();
-    miner.setup().await.unwrap();
-    let _ = miner.open("bc1qSELLER.rig1", 1).await.unwrap(); // first channel ok
-    miner.send_open("bc1qSELLER.rig1", 2).await.unwrap(); // second → stalls upstream
-    ign_rx
-        .recv()
-        .await
-        .expect("pool A received + stalled open #2");
-
-    // Switch to pool B: the in-flight open #2 must be abandoned with an error.
-    let sess = loop {
-        if let Some(s) = registry.get_all("bc1qSELLER.rig1").await.into_iter().next() {
-            break s;
-        }
-        tokio::task::yield_now().await;
-    };
-    sess.switch_to("o1".to_string(), ext_target(&b_addr.to_string(), "acctB"))
-        .await
-        .unwrap();
-
-    let err_request_id = miner
-        .read_until_cid(mining::MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR)
-        .await
-        .unwrap();
-    assert_eq!(err_request_id, 2, "pending open #2 abandoned with an error");
-}
-
-#[tokio::test]
-async fn delivered_work_is_credited_to_the_rental_order() {
-    // Default pool A (idle) + buyer pool B (rented).
-    let pool_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let a_addr = pool_a.local_addr().unwrap();
-    let pool_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let b_addr = pool_b.local_addr().unwrap();
-    let (a_tx, _a_rx) = mpsc::unbounded_channel::<u32>();
-    let (b_tx, mut b_rx) = mpsc::unbounded_channel::<u32>();
-    tokio::spawn(mock_pool(
-        pool_a,
-        vec![0xAA; 8],
-        7,
-        NoiseKeys::generate(),
-        a_tx,
-    ));
-    tokio::spawn(mock_pool(
-        pool_b,
-        vec![0xBB; 8],
-        99,
-        NoiseKeys::generate(),
-        b_tx,
-    ));
-
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
-    let registry = crate::registry::Registry::new();
-    let pool = crate::db::test_pool().await;
-    let orders = crate::orders::OrderStore::new(pool.clone());
-    let ctx = ProxyContext {
-        default_target: None,
-        registry: registry.clone(),
-        sv2_rigs: Default::default(),
-        sellers: crate::store::SellerStore::new(pool.clone()),
-        orders: orders.clone(),
-    };
-    register_rig(
-        &ctx.sellers,
-        "bc1qSELLER.rig1",
-        ext_target(&a_addr.to_string(), "acctA"),
-    )
-    .await;
-    let keys = NoiseKeys::generate();
-    tokio::spawn(async move {
-        let (sock, peer) = proxy.accept().await.unwrap();
-        let _ = handle_seller_miner_sv2(sock, peer.to_string(), ctx, keys).await;
-    });
-
-    let mut miner = MockMiner::connect(proxy_addr).await.unwrap();
-    miner.setup().await.unwrap();
-    let (down_cid, _) = miner.open("bc1qSELLER.rig1", 1).await.unwrap();
-
-    // Rent: create an order and switch the session onto buyer pool B.
-    let order = orders
-        .create(
-            "bc1qSELLER.rig1".into(),
-            ext_target(&b_addr.to_string(), "acctB"),
-            None,
-            0,
-            0.0,
-            0.0,
-        )
-        .await
-        .unwrap();
-    let sess = loop {
-        if let Some(s) = registry.get_all("bc1qSELLER.rig1").await.into_iter().next() {
-            break s;
-        }
-        tokio::task::yield_now().await;
-    };
-    sess.switch_to(order.id.clone(), ext_target(&b_addr.to_string(), "acctB"))
-        .await
-        .unwrap();
-    let _ = miner.read_until_set_extranonce().await.unwrap();
-
-    // Submit K accepted shares.
-    let k = 3u64;
-    for seq in 0..k {
-        miner.submit(down_cid, seq as u32).await.unwrap();
-        b_rx.recv().await.unwrap(); // pool B received the submit
-    }
-
-    // Work is buffered as the successes are forwarded; flush each poll to
-    // drain it to the DB (bounded, so a regression fails instead of hanging).
-    let mut credited = orders.get(&order.id).await.unwrap().unwrap();
-    for _ in 0..100_000 {
-        if credited.accepted_shares >= k {
-            break;
-        }
-        tokio::task::yield_now().await;
-        orders.flush().await;
-        credited = orders.get(&order.id).await.unwrap().unwrap();
-    }
-    assert_eq!(
-        credited.accepted_shares, k,
-        "accepted shares credited to order"
-    );
-    assert_eq!(
-        credited.submitted_shares, k,
-        "submitted shares tracked on order"
-    );
-    let expected = translate::difficulty_from_target(&diff1_target()) * k as f64;
-    assert!(credited.delivered_work > 0.0, "delivered work measured");
-    assert!(
-        (credited.delivered_work - expected).abs() <= expected * 1e-6 + f64::MIN_POSITIVE,
-        "delivered_work {} ~= {} (diff-weighted)",
-        credited.delivered_work,
-        expected
-    );
 }
 
 #[tokio::test]
@@ -1350,142 +983,6 @@ async fn a_group_job_reaches_only_the_members_of_its_own_group() {
     );
 }
 
-/// A pool that completes the channel open (cid 99) and then *immediately*
-/// broadcasts a `NewExtendedMiningJob` addressed to that channel — like a real
-/// pool bootstrapping a freshly opened channel right after its OpenSuccess.
-async fn mock_pool_job_after_open(listener: TcpListener, keys: NoiseKeys) -> anyhow::Result<()> {
-    let (sock, _) = listener.accept().await?;
-    let _ = sock.set_nodelay(true);
-    let stream = accept_noise_connection(sock, keys.public(), keys.secret(), CERT_VALIDITY)
-        .await
-        .map_err(|e| anyhow!("pool noise: {e:?}"))?;
-    let (mut read, mut write) = stream.into_split();
-    loop {
-        let f = read_one(&mut read).await?;
-        if wire::msg_type(&f) == common::MESSAGE_TYPE_SETUP_CONNECTION {
-            break;
-        }
-    }
-    write
-        .write_frame(setup_success(0))
-        .await
-        .map_err(|e| anyhow!("{e:?}"))?;
-    while let Ok(mut f) = read_one(&mut read).await {
-        if wire::msg_type(&f) == mining::MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL {
-            let Some(open) = parse_miner_open(&mut f) else {
-                continue;
-            };
-            let info = ChannelInfo {
-                request_id: open.spec.request_id(),
-                up_channel_id: 99,
-                extranonce_prefix: vec![0xBB; 8],
-                target: diff1_target(),
-                extranonce_size: 8,
-                group_channel_id: 0,
-            };
-            write
-                .write_frame(open_success_downstream(&open.spec, 99, 0, &info)?)
-                .await
-                .map_err(|e| anyhow!("{e:?}"))?;
-            // Bootstrap job, sent right after OpenSuccess to the channel id.
-            let empty_path: Vec<U256Owned> = vec![];
-            let job = mining::NewExtendedMiningJobOwned {
-                channel_id: 99,
-                job_id: 7,
-                ntime_start: Sv2OptionOwned::new(None),
-                version: 0x2000_0000,
-                version_rolling_allowed: true,
-                merkle_path: Seq0255Owned::new(empty_path).unwrap(),
-                coinbase_tx_prefix: B064KOwned::try_from(vec![]).unwrap(),
-                coinbase_tx_suffix: B064KOwned::try_from(vec![]).unwrap(),
-            };
-            write
-                .write_frame(wire::frame_from(AnyMessageOwned::Mining(
-                    MiningOwned::NewExtendedMiningJob(job),
-                )))
-                .await
-                .map_err(|e| anyhow!("{e:?}"))?;
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn switch_delivers_new_upstream_initial_job() {
-    // Regression: on a rental switch the proxy opens a fresh channel on the
-    // new upstream, then the steady reader takes over the same socket. The
-    // job the new pool broadcasts right after OpenSuccess must reach the miner
-    // (remapped to its stable downstream channel id) — i.e. the reader must
-    // already be on the new generation when it processes that first frame, and
-    // the post-OpenSuccess frames buffered on the socket must not be lost.
-    let pool_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let a_addr = pool_a.local_addr().unwrap();
-    let pool_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let b_addr = pool_b.local_addr().unwrap();
-    let (a_tx, _a_rx) = mpsc::unbounded_channel::<u32>();
-    tokio::spawn(mock_pool(
-        pool_a,
-        vec![0xAA; 8],
-        7,
-        NoiseKeys::generate(),
-        a_tx,
-    ));
-    tokio::spawn(mock_pool_job_after_open(pool_b, NoiseKeys::generate()));
-
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
-    let registry = crate::registry::Registry::new();
-    let db = crate::db::test_pool().await;
-    let ctx = ProxyContext {
-        default_target: None,
-        registry: registry.clone(),
-        sv2_rigs: Default::default(),
-        sellers: crate::store::SellerStore::new(db.clone()),
-        orders: crate::orders::OrderStore::new(db.clone()),
-    };
-    register_rig(
-        &ctx.sellers,
-        "bc1qSELLER.rig1",
-        ext_target(&a_addr.to_string(), "acctA"),
-    )
-    .await;
-    let keys = NoiseKeys::generate();
-    tokio::spawn(async move {
-        let (sock, peer) = proxy.accept().await.unwrap();
-        let _ = handle_seller_miner_sv2(sock, peer.to_string(), ctx, keys).await;
-    });
-
-    let mut miner = MockMiner::connect(proxy_addr).await.unwrap();
-    miner.setup().await.unwrap();
-    let (down_cid, _) = miner.open("bc1qSELLER.rig1", 1).await.unwrap();
-
-    // Rent: switch onto pool B, which sends a job right after the reopen.
-    let sess = loop {
-        if let Some(s) = registry.get_all("bc1qSELLER.rig1").await.into_iter().next() {
-            break s;
-        }
-        tokio::task::yield_now().await;
-    };
-    sess.switch_to("o1".to_string(), ext_target(&b_addr.to_string(), "acctB"))
-        .await
-        .unwrap();
-
-    // The new upstream's bootstrap job must reach the miner, remapped to the
-    // stable downstream channel id (read_until_cid skips the switch's
-    // SetExtranoncePrefix/SetTarget re-point frames).
-    let job_cid = tokio::time::timeout(
-        Duration::from_secs(5),
-        miner.read_until_cid(mining::MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB),
-    )
-    .await
-    .expect("new upstream's post-switch job was dropped — timed out")
-    .unwrap();
-    assert_eq!(
-        job_cid, down_cid,
-        "post-switch job remapped to the stable downstream channel id"
-    );
-}
-
 /// A pool that completes one channel open then drops the connection AND its
 /// listener — simulating a pool that goes away mid-rental (reconnects refused).
 async fn mock_pool_drop_once(listener: TcpListener, keys: NoiseKeys) -> anyhow::Result<()> {
@@ -1531,183 +1028,23 @@ async fn mock_pool_drop_once(listener: TcpListener, keys: NoiseKeys) -> anyhow::
 }
 
 #[tokio::test]
-async fn mid_rental_failover_to_fallback_on_primary_drop() {
-    // Rental primary serves the open then drops; the supervisor must reconnect,
-    // find the primary gone, and fail over to the fallback pool.
-    let pool_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let a_addr = pool_a.local_addr().unwrap();
-    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let primary_addr = primary.local_addr().unwrap();
-    let pool_fb = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let fb_addr = pool_fb.local_addr().unwrap();
-    let (a_tx, _a_rx) = mpsc::unbounded_channel::<u32>();
-    let (fb_tx, _fb_rx) = mpsc::unbounded_channel::<u32>();
-    tokio::spawn(mock_pool(
-        pool_a,
-        vec![0xAA; 8],
-        7,
-        NoiseKeys::generate(),
-        a_tx,
-    ));
-    tokio::spawn(mock_pool_drop_once(primary, NoiseKeys::generate()));
-    tokio::spawn(mock_pool(
-        pool_fb,
-        vec![0xCC; 8],
-        55,
-        NoiseKeys::generate(),
-        fb_tx,
-    ));
-
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
-    let registry = crate::registry::Registry::new();
-    let db = crate::db::test_pool().await;
-    let orders = crate::orders::OrderStore::new(db.clone());
-    let ctx = ProxyContext {
-        default_target: None,
-        registry: registry.clone(),
-        sv2_rigs: Default::default(),
-        sellers: crate::store::SellerStore::new(db.clone()),
-        orders: orders.clone(),
-    };
-    register_rig(
-        &ctx.sellers,
-        "bc1qSELLER.rig1",
-        ext_target(&a_addr.to_string(), "acctA"),
-    )
-    .await;
-    let keys = NoiseKeys::generate();
-    tokio::spawn(async move {
-        let (sock, peer) = proxy.accept().await.unwrap();
-        let _ = handle_seller_miner_sv2(sock, peer.to_string(), ctx, keys).await;
-    });
-
-    let mut miner = MockMiner::connect(proxy_addr).await.unwrap();
-    miner.setup().await.unwrap();
-    let (_down_cid, _) = miner.open("bc1qSELLER.rig1", 1).await.unwrap();
-
-    let order = orders
-        .create(
-            "bc1qSELLER.rig1".into(),
-            ext_target(&primary_addr.to_string(), "acctP"),
-            Some(ext_target(&fb_addr.to_string(), "acctFB")),
-            0,
-            0.0,
-            0.0,
-        )
+async fn a_rental_whose_primary_drops_goes_on_at_the_fallback() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary = ext_target(&listener.local_addr().unwrap().to_string(), "acctP");
+    tokio::spawn(mock_pool_drop_once(listener, NoiseKeys::generate()));
+    let fallback = spawn_mock_pool(0xCC).await;
+    let ctx = sv2_ctx().await;
+    ctx.orders
+        .create(RIG.into(), primary, Some(fallback), 0, 1.0, 0.0)
         .await
         .unwrap();
-    let sess = loop {
-        if let Some(s) = registry.get_all("bc1qSELLER.rig1").await.into_iter().next() {
-            break s;
-        }
-        tokio::task::yield_now().await;
-    };
-    // Lands on the primary; the primary then drops → supervisor fails over.
-    sess.switch_to_order(order.id.clone()).await.unwrap();
-
-    // The miner is eventually re-pointed to the fallback (0xCC) by the supervisor.
-    let mut got_fb = false;
-    for _ in 0..50 {
-        let res =
-            tokio::time::timeout(Duration::from_secs(5), miner.read_until_set_extranonce()).await;
-        let Ok(Ok((_, prefix))) = res else { break };
-        if prefix == vec![0xCC; 8] {
-            got_fb = true;
-            break;
-        }
-    }
-    assert!(
-        got_fb,
-        "supervisor failed the dropped primary over to the fallback pool"
-    );
-}
-
-#[tokio::test]
-async fn switch_falls_back_when_primary_pool_is_down() {
-    // Rental primary points at a dead port; fallback = a live pool. switch_to_order
-    // must try the primary, fail fast, and land on the fallback.
-    let pool_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let a_addr = pool_a.local_addr().unwrap();
-    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_addr = dead.local_addr().unwrap();
-    drop(dead); // free the port → connect refused
-    let pool_fb = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let fb_addr = pool_fb.local_addr().unwrap();
-    let (a_tx, _a_rx) = mpsc::unbounded_channel::<u32>();
-    let (fb_tx, _fb_rx) = mpsc::unbounded_channel::<u32>();
-    tokio::spawn(mock_pool(
-        pool_a,
-        vec![0xAA; 8],
-        7,
-        NoiseKeys::generate(),
-        a_tx,
-    ));
-    tokio::spawn(mock_pool(
-        pool_fb,
-        vec![0xCC; 8],
-        55,
-        NoiseKeys::generate(),
-        fb_tx,
-    ));
-
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
-    let registry = crate::registry::Registry::new();
-    let db = crate::db::test_pool().await;
-    let orders = crate::orders::OrderStore::new(db.clone());
-    let ctx = ProxyContext {
-        default_target: None,
-        registry: registry.clone(),
-        sv2_rigs: Default::default(),
-        sellers: crate::store::SellerStore::new(db.clone()),
-        orders: orders.clone(),
-    };
-    register_rig(
-        &ctx.sellers,
-        "bc1qSELLER.rig1",
-        ext_target(&a_addr.to_string(), "acctA"),
-    )
-    .await;
-    let keys = NoiseKeys::generate();
-    tokio::spawn(async move {
-        let (sock, peer) = proxy.accept().await.unwrap();
-        let _ = handle_seller_miner_sv2(sock, peer.to_string(), ctx, keys).await;
-    });
-
-    let mut miner = MockMiner::connect(proxy_addr).await.unwrap();
+    let addr = spawn_sv2_proxy(ctx).await;
+    let mut miner = MockMiner::connect(addr).await.unwrap();
     miner.setup().await.unwrap();
-    let (down_cid, _) = miner.open("bc1qSELLER.rig1", 1).await.unwrap();
-
-    let order = orders
-        .create(
-            "bc1qSELLER.rig1".into(),
-            ext_target(&dead_addr.to_string(), "acctDead"),
-            Some(ext_target(&fb_addr.to_string(), "acctFB")),
-            0,
-            0.0,
-            0.0,
-        )
-        .await
-        .unwrap();
-
-    let sess = loop {
-        if let Some(s) = registry.get_all("bc1qSELLER.rig1").await.into_iter().next() {
-            break s;
-        }
-        tokio::task::yield_now().await;
-    };
-    sess.switch_to_order(order.id.clone()).await.unwrap();
-
-    // Landed on the fallback: the miner is re-pointed to FB's extranonce prefix.
-    let (re_cid, prefix) = miner.read_until_set_extranonce().await.unwrap();
-    assert_eq!(
-        prefix,
-        vec![0xCC; 8],
-        "primary down → switched to fallback pool"
-    );
-    assert_eq!(re_cid, down_cid);
-    assert_eq!(sess.status().await.routing, "rented");
+    let (_, prefix) = miner.open(RIG, 1).await.unwrap();
+    assert_ne!(prefix, vec![0xCC; 8], "the primary comes first");
+    await_closed(&mut miner).await;
+    assert_eq!(first_channel_within(addr, 5).await, vec![0xCC; 8]);
 }
 
 #[tokio::test]
@@ -1938,133 +1275,18 @@ async fn connect_with_active_rental_opens_on_the_fallback_when_the_primary_is_do
 }
 
 #[tokio::test]
-async fn concurrent_switches_leave_a_consistent_session() {
-    // Two switches fired at once must serialize (the switch lock) and leave the
-    // session internally consistent: `routing`/`order_id` agree with the active
-    // upstream, and a submit reaches exactly that pool on its remapped cid.
-    let pool_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let a_addr = pool_a.local_addr().unwrap();
-    let pool_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let b_addr = pool_b.local_addr().unwrap();
-    let pool_c = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let c_addr = pool_c.local_addr().unwrap();
-    let (a_tx, _a_rx) = mpsc::unbounded_channel::<u32>();
-    let (b_tx, mut b_rx) = mpsc::unbounded_channel::<u32>();
-    let (c_tx, mut c_rx) = mpsc::unbounded_channel::<u32>();
-    tokio::spawn(mock_pool(
-        pool_a,
-        vec![0xAA; 8],
-        7,
-        NoiseKeys::generate(),
-        a_tx,
-    ));
-    tokio::spawn(mock_pool(
-        pool_b,
-        vec![0xBB; 8],
-        99,
-        NoiseKeys::generate(),
-        b_tx,
-    ));
-    tokio::spawn(mock_pool(
-        pool_c,
-        vec![0xCC; 8],
-        199,
-        NoiseKeys::generate(),
-        c_tx,
-    ));
-
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
-    let registry = crate::registry::Registry::new();
-    let db = crate::db::test_pool().await;
-    let ctx = ProxyContext {
-        default_target: None,
-        registry: registry.clone(),
-        sv2_rigs: Default::default(),
-        sellers: crate::store::SellerStore::new(db.clone()),
-        orders: crate::orders::OrderStore::new(db.clone()),
-    };
-    register_rig(
-        &ctx.sellers,
-        "bc1qSELLER.rig1",
-        ext_target(&a_addr.to_string(), "acctA"),
-    )
-    .await;
-    let keys = NoiseKeys::generate();
-    tokio::spawn(async move {
-        let (sock, peer) = proxy.accept().await.unwrap();
-        let _ = handle_seller_miner_sv2(sock, peer.to_string(), ctx, keys).await;
-    });
-
-    let mut miner = MockMiner::connect(proxy_addr).await.unwrap();
-    miner.setup().await.unwrap();
-    let (down_cid, _) = miner.open("bc1qSELLER.rig1", 1).await.unwrap();
-
-    let sess = loop {
-        if let Some(s) = registry.get_all("bc1qSELLER.rig1").await.into_iter().next() {
-            break s;
-        }
-        tokio::task::yield_now().await;
-    };
-
-    // Fire both switches concurrently; the switch lock serializes them.
-    let b_url = b_addr.to_string();
-    let c_url = c_addr.to_string();
-    let (rb, rc) = tokio::join!(
-        sess.switch_to("oB".to_string(), ext_target(&b_url, "acctB")),
-        sess.switch_to("oC".to_string(), ext_target(&c_url, "acctC")),
-    );
-    rb.unwrap();
-    rc.unwrap();
-
-    // Whichever won, routing/order and the active upstream must agree, and a
-    // submit must reach that same pool (its remapped upstream cid).
-    let st = sess.status().await;
-    assert_eq!(st.routing, "rented");
-    miner.submit(down_cid, 0).await.unwrap();
-    match st.order_id.as_deref() {
-        Some("oB") => {
-            assert_eq!(
-                st.upstream_url, b_url,
-                "active matches the winning order (B)"
-            );
-            assert_eq!(b_rx.recv().await.unwrap(), 99, "submit reached pool B");
-        }
-        Some("oC") => {
-            assert_eq!(
-                st.upstream_url, c_url,
-                "active matches the winning order (C)"
-            );
-            assert_eq!(c_rx.recv().await.unwrap(), 199, "submit reached pool C");
-        }
-        other => panic!("unexpected winning order {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn same_worker_miners_form_one_rig_switched_together() {
+async fn same_worker_miners_form_one_rig() {
     // MRR model: 2 miners under the SAME worker name = one rig. They are
-    // BUNDLED onto one shared upstream (one connection, two channels); renting
-    // switches the rig (both members at once) and the status covers both.
+    // BUNDLED onto one shared upstream (one connection, two channels).
     let pool_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a_addr = pool_a.local_addr().unwrap();
-    let pool_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let b_addr = pool_b.local_addr().unwrap();
     let (a_tx, _a_rx) = mpsc::unbounded_channel::<u32>();
-    let (b_tx, _b_rx) = mpsc::unbounded_channel::<u32>();
     tokio::spawn(mock_pool_multi(
         pool_a,
         vec![0xAA; 8],
         7,
         NoiseKeys::generate(),
         a_tx,
-    ));
-    tokio::spawn(mock_pool_multi(
-        pool_b,
-        vec![0xBB; 8],
-        99,
-        NoiseKeys::generate(),
-        b_tx,
     ));
 
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2100,7 +1322,7 @@ async fn same_worker_miners_form_one_rig_switched_together() {
     // pool A (the second attaches as a member, no second upstream).
     let mut m1 = MockMiner::connect(proxy_addr).await.unwrap();
     m1.setup().await.unwrap();
-    let (cid1, p1) = m1.open("bc1qSELLER.farm", 1).await.unwrap();
+    let (_cid1, p1) = m1.open("bc1qSELLER.farm", 1).await.unwrap();
     assert_eq!(p1, vec![0xAA; 8], "miner 1 on seller default pool A");
     let mut m2 = MockMiner::connect(proxy_addr).await.unwrap();
     m2.setup().await.unwrap();
@@ -2120,23 +1342,6 @@ async fn same_worker_miners_form_one_rig_switched_together() {
         1,
         "two same-rig miners → one shared session"
     );
-
-    // Rent the rig: switching the single session re-points BOTH members.
-    sessions[0]
-        .switch_to("o1".to_string(), ext_target(&b_addr.to_string(), "acctB"))
-        .await
-        .unwrap();
-
-    // BOTH miners get re-pointed to pool B (new prefix), same channel id.
-    let (rc1, rp1) = m1.read_until_set_extranonce().await.unwrap();
-    assert_eq!(rp1, vec![0xBB; 8], "miner 1 switched to pool B");
-    assert_eq!(rc1, cid1, "miner 1 keeps its downstream channel id");
-    let (_rc2, rp2) = m2.read_until_set_extranonce().await.unwrap();
-    assert_eq!(rp2, vec![0xBB; 8], "miner 2 switched to pool B");
-
-    // The rig reads as rented.
-    let st = registry.aggregated_status("bc1qSELLER.farm").await.unwrap();
-    assert_eq!(st.routing, "rented", "the whole rig is rented");
 }
 
 #[tokio::test]
@@ -2229,98 +1434,6 @@ async fn bundled_member_can_leave_and_rejoin_without_dropping_the_rig() {
         1,
         "rejoin attaches to the existing rig, not a new session"
     );
-}
-
-#[tokio::test]
-async fn three_same_rig_miners_bundle_and_switch_together() {
-    // Three miners under one worker share a single upstream; renting the rig
-    // re-points all three members to the buyer pool at once.
-    let pool_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let a_addr = pool_a.local_addr().unwrap();
-    let pool_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let b_addr = pool_b.local_addr().unwrap();
-    let (a_tx, _a_rx) = mpsc::unbounded_channel::<u32>();
-    let (b_tx, _b_rx) = mpsc::unbounded_channel::<u32>();
-    tokio::spawn(mock_pool_multi(
-        pool_a,
-        vec![0xAA; 8],
-        7,
-        NoiseKeys::generate(),
-        a_tx,
-    ));
-    tokio::spawn(mock_pool_multi(
-        pool_b,
-        vec![0xBB; 8],
-        99,
-        NoiseKeys::generate(),
-        b_tx,
-    ));
-
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
-    let registry = crate::registry::Registry::new();
-    let db = crate::db::test_pool().await;
-    let ctx = ProxyContext {
-        default_target: None,
-        registry: registry.clone(),
-        sv2_rigs: Default::default(),
-        sellers: crate::store::SellerStore::new(db.clone()),
-        orders: crate::orders::OrderStore::new(db.clone()),
-    };
-    register_rig(
-        &ctx.sellers,
-        "bc1qSELLER.farm",
-        ext_target(&a_addr.to_string(), "acctA"),
-    )
-    .await;
-    let keys = NoiseKeys::generate();
-    tokio::spawn(async move {
-        loop {
-            let (sock, peer) = proxy.accept().await.unwrap();
-            let ctx = ctx.clone();
-            let keys = keys.clone();
-            tokio::spawn(async move {
-                let _ = handle_seller_miner_sv2(sock, peer.to_string(), ctx, keys).await;
-            });
-        }
-    });
-
-    // Three same-rig miners (connected one after another so each bundles onto
-    // the rig the first one created).
-    let mut miners = Vec::new();
-    let mut cids = Vec::new();
-    for _ in 0..3 {
-        let mut m = MockMiner::connect(proxy_addr).await.unwrap();
-        m.setup().await.unwrap();
-        let (cid, p) = m.open("bc1qSELLER.farm", 1).await.unwrap();
-        assert_eq!(p, vec![0xAA; 8], "miner on shared pool A");
-        cids.push(cid);
-        miners.push(m);
-    }
-
-    let sessions = loop {
-        let s = registry.get_all("bc1qSELLER.farm").await;
-        if s.len() == 1 {
-            break s;
-        }
-        tokio::task::yield_now().await;
-    };
-    assert_eq!(
-        sessions.len(),
-        1,
-        "three same-rig miners → one shared session"
-    );
-
-    // Rent: switching the single session re-points ALL three members.
-    sessions[0]
-        .switch_to("o1".to_string(), ext_target(&b_addr.to_string(), "acctB"))
-        .await
-        .unwrap();
-    for (i, m) in miners.iter_mut().enumerate() {
-        let (rc, rp) = m.read_until_set_extranonce().await.unwrap();
-        assert_eq!(rp, vec![0xBB; 8], "miner {i} switched to pool B");
-        assert_eq!(rc, cids[i], "miner {i} keeps its downstream channel id");
-    }
 }
 
 #[tokio::test]
@@ -2878,95 +1991,6 @@ async fn sv2_miner_rented_onto_sv1_pool_translates_end_to_end() {
     let st = sess.status().await;
     assert!(st.accepted_shares >= 1, "accepted share counted");
     assert!(st.delivered_work > 0.0, "delivered work credited");
-}
-
-#[tokio::test]
-async fn rent_sv2_miner_switches_onto_sv1_pool() {
-    // Idle on an SV2 pool (passthrough), then rented onto an SV1 buyer pool —
-    // the switch must translate (swap_to_sv1_translate) and re-point the miner.
-    let sv2_idle = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let idle_addr = sv2_idle.local_addr().unwrap();
-    let (idle_tx, _idle_rx) = mpsc::unbounded_channel::<u32>();
-    tokio::spawn(mock_pool(
-        sv2_idle,
-        vec![0xAA; 8],
-        7,
-        NoiseKeys::generate(),
-        idle_tx,
-    ));
-    let sv1_buyer = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let buyer_addr = sv1_buyer.local_addr().unwrap();
-    let (sub_tx, mut sub_rx) = mpsc::unbounded_channel::<()>();
-    tokio::spawn(mock_sv1_pool_translate(sv1_buyer, sub_tx));
-
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
-    let registry = crate::registry::Registry::new();
-    let db = crate::db::test_pool().await;
-    let orders = crate::orders::OrderStore::new(db.clone());
-    let ctx = ProxyContext {
-        default_target: None,
-        registry: registry.clone(),
-        sv2_rigs: Default::default(),
-        sellers: crate::store::SellerStore::new(db.clone()),
-        orders: orders.clone(),
-    };
-    register_rig(
-        &ctx.sellers,
-        "bc1qSELLER.rig1",
-        ext_target(&idle_addr.to_string(), "acctIdle"),
-    )
-    .await;
-    let keys = NoiseKeys::generate();
-    tokio::spawn(async move {
-        let (sock, peer) = proxy.accept().await.unwrap();
-        let _ = handle_seller_miner_sv2(sock, peer.to_string(), ctx, keys).await;
-    });
-
-    let mut miner = MockMiner::connect(proxy_addr).await.unwrap();
-    miner.setup().await.unwrap();
-    let (down_cid, prefix) = miner.open("bc1qSELLER.rig1", 1).await.unwrap();
-    assert_eq!(prefix, vec![0xAA; 8], "idle on the SV2 pool (passthrough)");
-
-    // Rent onto the SV1 buyer pool → translated switch.
-    let sess = loop {
-        if let Some(s) = registry.get_all("bc1qSELLER.rig1").await.into_iter().next() {
-            break s;
-        }
-        tokio::task::yield_now().await;
-    };
-    let buyer = ext_target(&buyer_addr.to_string(), "acctBuyer");
-    let order = orders
-        .create("bc1qSELLER.rig1".into(), buyer.clone(), None, 0, 0.0, 0.0)
-        .await
-        .unwrap();
-    sess.switch_to(order.id.clone(), buyer).await.unwrap();
-
-    // Re-pointed to the SV1 extranonce, then a translated job + accepted share.
-    let (re_cid, re_prefix) =
-        tokio::time::timeout(Duration::from_secs(15), miner.read_until_set_extranonce())
-            .await
-            .expect("set_extranonce after the translated switch")
-            .unwrap();
-    assert_eq!(re_cid, down_cid, "channel id stable across the switch");
-    assert_eq!(
-        re_prefix,
-        vec![0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe],
-        "now on the SV1 extranonce1"
-    );
-    let _ = tokio::time::timeout(
-        Duration::from_secs(5),
-        miner.read_until_cid(mining::MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB),
-    )
-    .await
-    .expect("translated job after switch")
-    .unwrap();
-    miner.submit(down_cid, 0).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), sub_rx.recv())
-        .await
-        .expect("share reached the SV1 buyer pool")
-        .unwrap();
-    assert_eq!(sess.status().await.routing, "rented");
 }
 
 // ── self-validating combo 4: a real mined share, validated by the pool ──
@@ -3591,8 +2615,8 @@ async fn force_reconnect_drops_all_bundled_members() {
 async fn reattach_reconciles_rig_onto_active_rental_pool() {
     // A member reconnecting while its rig stays alive (another member keeps it
     // up) must NOT bundle onto the rig's stale upstream. The attach path
-    // re-resolves the active order and swaps the shared upstream first — which
-    // also re-points every still-connected member.
+    // re-resolves the active order and builds a fresh rig, and the members of the
+    // old one are dropped to join it.
     let pool_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a_addr = pool_a.local_addr().unwrap();
     let pool_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3686,16 +2710,10 @@ async fn reattach_reconciles_rig_onto_active_rental_pool() {
         "reattaching member must land on the rented pool B, not the stale A"
     );
 
-    // The still-connected member rides the same shared upstream → re-pointed.
-    let (_rc, rp) = m1.read_until_set_extranonce().await.unwrap();
-    assert_eq!(
-        rp,
-        vec![0xBB; 8],
-        "existing member re-pointed by the reconcile"
-    );
+    await_closed(&mut m1).await;
 
     let st = registry.aggregated_status("bc1qSELLER.farm").await.unwrap();
-    assert_eq!(st.routing, "rented", "rig reads as rented after reconcile");
+    assert_eq!(st.routing, "rented", "rig reads as rented");
 }
 
 #[tokio::test]
@@ -3918,8 +2936,7 @@ async fn reattach_into_empty_grace_hull_routes_to_an_sv1_rental_in_one_connect()
         !sessions[0].ptr_eq(&AnySession::Sv2(hull.clone())),
         "the registered session is not the retired hull"
     );
-    // Retired for good: its tasks have stopped, and a switch retry still
-    // holding it cannot install a new upstream on it.
+    // Retired for good: its tasks have stopped.
     tokio::time::sleep(Duration::from_millis(50)).await;
     {
         let i = hull.inner.lock().await;
@@ -3928,15 +2945,6 @@ async fn reattach_into_empty_grace_hull_routes_to_an_sv1_rental_in_one_connect()
         assert!(i.supervisor.as_ref().is_none_or(|h| h.is_finished()));
         assert!(i.vardiff.as_ref().is_none_or(|h| h.is_finished()));
     }
-    assert!(
-        hull.switch_to(
-            "o-retired".into(),
-            ext_target(&buyer_addr.to_string(), "acctBuyer")
-        )
-        .await
-        .is_err(),
-        "a retired rig takes no new upstream"
-    );
 
     // Still connected past the old retry's first backoff, and mining for B.
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -4045,242 +3053,10 @@ async fn a_real_sv2_pool_still_probes_clean() {
     pool.abort();
 }
 
-/// A pool restart re-opens every channel of a rig on one connection. The pool
-/// sends each channel's first job right after ITS OpenSuccess — i.e. while the
-/// proxy is already waiting for the NEXT channel's success. Those frames must
-/// reach the miners.
-///
-/// Dropped, they would leave every channel but the last hashing a job under an
-/// extranonce prefix the pool has reassigned (`job-not-found` /
-/// `difficulty-too-low` on every share).
-///
-/// The assertion is per channel, not a count: with three channels a relay that
-/// drops them still delivers ONE job (the last channel's, read by the steady
-/// reader), so "at least one job arrived" would pass on the defect.
 #[tokio::test]
-async fn upstream_reopen_delivers_a_job_to_every_channel() {
-    let pool_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let a_addr = pool_a.local_addr().unwrap();
-    let pool_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let b_addr = pool_b.local_addr().unwrap();
-    let (a_tx, _a_rx) = mpsc::unbounded_channel();
-    let (b_tx, _b_rx) = mpsc::unbounded_channel();
-    let pool_keys = NoiseKeys::generate();
-    tokio::spawn(mock_pool(pool_a, vec![0xAA; 4], 7, pool_keys.clone(), a_tx));
-    tokio::spawn(mock_pool(
-        pool_b,
-        vec![0xBB; 4],
-        99,
-        pool_keys.clone(),
-        b_tx,
-    ));
-
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
-    let registry = crate::registry::Registry::new();
-    let pool = crate::db::test_pool().await;
-    let ctx = ProxyContext {
-        default_target: None,
-        registry: registry.clone(),
-        sv2_rigs: Default::default(),
-        sellers: crate::store::SellerStore::new(pool.clone()),
-        orders: crate::orders::OrderStore::new(pool.clone()),
-    };
-    register_rig(
-        &ctx.sellers,
-        "bc1qSELLER.rig1",
-        ext_target(&a_addr.to_string(), "acctA"),
-    )
-    .await;
-    let keys = NoiseKeys::generate();
-    tokio::spawn(async move {
-        let (sock, peer) = proxy.accept().await.unwrap();
-        let _ = handle_seller_miner_sv2(sock, peer.to_string(), ctx, keys).await;
-    });
-
-    let mut miner = MockMiner::connect(proxy_addr).await.unwrap();
-    miner.setup().await.unwrap();
-    // Three channels, like the three bitaxes bundled onto one rig on prod.
-    let (cid1, _) = miner.open("bc1qSELLER.rig1", 1).await.unwrap();
-    let (cid2, _) = miner.open("bc1qSELLER.rig1", 2).await.unwrap();
-    let (cid3, _) = miner.open("bc1qSELLER.rig1", 3).await.unwrap();
-    let opened: HashSet<u32> = [cid1, cid2, cid3].into_iter().collect();
-    assert_eq!(opened.len(), 3, "three distinct downstream channels");
-
-    // Precondition, and the negative control's other half: on pool A every
-    // channel got its job the ordinary way (miner-driven opens, steady reader).
-    let on_a = miner
-        .channels_with_a_job(3, std::time::Duration::from_secs(5))
-        .await;
-    assert_eq!(
-        on_a, opened,
-        "before any switch every channel must already have a job; got {on_a:?}"
-    );
-
-    // Now the case under test: ONE re-open loop over all three channels.
-    let sess = loop {
-        if let Some(s) = registry.get_all("bc1qSELLER.rig1").await.into_iter().next() {
-            break s;
-        }
-        tokio::task::yield_now().await;
-    };
-    sess.switch_to("o1".to_string(), ext_target(&b_addr.to_string(), "acctB"))
-        .await
-        .unwrap();
-
-    let on_b = miner
-        .channels_with_a_job(3, std::time::Duration::from_secs(5))
-        .await;
-    assert_eq!(
-        on_b,
-        opened,
-        "every channel must get a job from the new upstream, not just the last \
-         one opened; missing {:?}",
-        opened.difference(&on_b).collect::<Vec<_>>()
-    );
-}
-
-/// A rig that failed over to SV1 and came straight back to SV2 must accept
-/// bundling again.
-///
-/// `attach_member` refuses while the rig is `translating`, and rightly so — a
-/// translated rig speaks one SV1 connection and cannot multiplex a second
-/// member onto it. But the flag has to come back DOWN when a swap returns the
-/// rig to SV2, or same-rig miners reconnecting afterwards are each refused and
-/// come up as standalone sessions.
-#[tokio::test]
-async fn a_rig_that_came_back_from_translation_bundles_again() {
-    // Idle pool speaks SV2 → the rig registers as the bundle target, as on prod.
-    let sv2_idle = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let idle_addr = sv2_idle.local_addr().unwrap();
-    let (idle_tx, _idle_rx) = mpsc::unbounded_channel::<u32>();
-    tokio::spawn(mock_pool_multi(
-        sv2_idle,
-        vec![0xAA; 8],
-        7,
-        NoiseKeys::generate(),
-        idle_tx,
-    ));
-
-    // The pool it fails over to speaks SV1 → that swap translates.
-    let sv1_pool = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let sv1_addr = sv1_pool.local_addr().unwrap();
-    let (sub_tx, _sub_rx) = mpsc::unbounded_channel::<()>();
-    tokio::spawn(mock_sv1_pool_translate(sv1_pool, sub_tx));
-
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
-    let registry = crate::registry::Registry::new();
-    let db = crate::db::test_pool().await;
-    let orders = crate::orders::OrderStore::new(db.clone());
-    let ctx = ProxyContext {
-        default_target: None,
-        registry: registry.clone(),
-        sv2_rigs: Default::default(),
-        sellers: crate::store::SellerStore::new(db.clone()),
-        orders: orders.clone(),
-    };
-    register_rig(
-        &ctx.sellers,
-        "bc1qSELLER.farm",
-        ext_target(&idle_addr.to_string(), "acctA"),
-    )
-    .await;
-    let keys = NoiseKeys::generate();
-    tokio::spawn(async move {
-        loop {
-            let (sock, peer) = proxy.accept().await.unwrap();
-            let ctx = ctx.clone();
-            let keys = keys.clone();
-            tokio::spawn(async move {
-                let _ = handle_seller_miner_sv2(sock, peer.to_string(), ctx, keys).await;
-            });
-        }
-    });
-
-    let mut m1 = MockMiner::connect(proxy_addr).await.unwrap();
-    m1.setup().await.unwrap();
-    let (cid1, p1) = m1.open("bc1qSELLER.farm", 1).await.unwrap();
-    assert_eq!(p1, vec![0xAA; 8], "first member is on the SV2 idle pool");
-    let sess = loop {
-        if let Some(s) = registry.get_all("bc1qSELLER.farm").await.into_iter().next() {
-            break s;
-        }
-        tokio::task::yield_now().await;
-    };
-    let crate::control::AnySession::Sv2(rig) = sess.clone() else {
-        panic!("the rig must be an SV2 session");
-    };
-
-    // Away to SV1 …
-    let sv1_target = ext_target(&sv1_addr.to_string(), "acctSv1");
-    let order = orders
-        .create(
-            "bc1qSELLER.farm".into(),
-            sv1_target.clone(),
-            None,
-            0,
-            0.0,
-            0.0,
-        )
-        .await
-        .unwrap();
-    sess.switch_to(order.id.clone(), sv1_target).await.unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(15), m1.read_until_set_extranonce())
-        .await
-        .expect("set_extranonce after the translated switch")
-        .unwrap();
-    // Precondition — without it the swap back would prove nothing, because a
-    // rig that never translated has nothing to clear.
-    assert!(
-        rig.is_translating().await,
-        "precondition: the failover must actually have translated the rig"
-    );
-
-    // … and straight back to the SV2 idle pool, as the prod failover did.
-    // Cancel first: a still-active order would send the NEXT miner straight to
-    // the buyer's pool, so the test would be measuring the wrong upstream.
-    orders.cancel(&order.id).await.unwrap();
-    rig.revert().await.unwrap();
-    let (re_cid, re_prefix) =
-        tokio::time::timeout(Duration::from_secs(15), m1.read_until_set_extranonce())
-            .await
-            .expect("set_extranonce after the swap back to SV2")
-            .unwrap();
-    assert_eq!(re_cid, cid1, "channel id stable across the swap");
-    assert_eq!(
-        re_prefix,
-        vec![0xAA; 8],
-        "back on the SV2 pool's extranonce"
-    );
-    assert!(
-        !rig.is_translating().await,
-        "a rig back on a native SV2 upstream must not still call itself translating"
-    );
-
-    // A second same-rig miner must now bundle onto that rig, not build its own.
-    let mut m2 = MockMiner::connect(proxy_addr).await.unwrap();
-    m2.setup().await.unwrap();
-    let (_cid2, p2) = m2.open("bc1qSELLER.farm", 1).await.unwrap();
-    assert_eq!(
-        p2,
-        vec![0xAA; 8],
-        "the second member shares the rig's SV2 upstream"
-    );
-    assert_eq!(
-        registry.get_all("bc1qSELLER.farm").await.len(),
-        1,
-        "both miners are one rig; a second registry entry means the stale \
-         `translating` flag refused the bundle"
-    );
-}
-
-#[tokio::test]
-async fn a_failed_attach_switch_is_retried_until_the_rental_pool_answers() {
-    // Members attach while the one TCP connect to the rental pool fails. The
-    // attach must keep retrying while the order is active, and land the rig on
-    // the rental once the pool is reachable again, instead of mining for the
-    // seller for the rest of the order.
+async fn a_rig_whose_rental_pool_is_down_mines_there_once_it_answers() {
+    // Until the rental's pool answers the miners are turned away: they do not
+    // mine for the seller during a rental.
     let pool_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a_addr = pool_a.local_addr().unwrap();
     let (a_tx, _a_rx) = mpsc::unbounded_channel::<u32>();
@@ -4291,9 +3067,7 @@ async fn a_failed_attach_switch_is_retried_until_the_rental_pool_answers() {
         NoiseKeys::generate(),
         a_tx,
     ));
-    // Pool B: reserve an address, then close it so the first switch hits a
-    // dead port (ProbeFailure::Unreachable, not NotSv2).
-    let b_addr = dead_addr().await;
+    let (pool_b, b_up) = crate::probe::tests::switchable(&spawn_mock_pool(0xBB).await).await;
 
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy.local_addr().unwrap();
@@ -4341,7 +3115,7 @@ async fn a_failed_attach_switch_is_retried_until_the_rental_pool_answers() {
     orders
         .create(
             "bc1qSELLER.farm".to_string(),
-            ext_target(&b_addr, "acctB"),
+            pool_b,
             None,
             crate::orders::now_ms() + 60_000,
             1.0,
@@ -4350,41 +3124,12 @@ async fn a_failed_attach_switch_is_retried_until_the_rental_pool_answers() {
         .await
         .unwrap();
 
-    // Second member attaches: the reconcile switch fails, it bundles on A.
     let mut m2 = MockMiner::connect(proxy_addr).await.unwrap();
     m2.setup().await.unwrap();
-    let (_c2, p2) = m2.open("bc1qSELLER.farm", 1).await.unwrap();
-    assert_eq!(p2, vec![0xAA; 8], "with B down the attach bundles on A");
-    let st = registry.aggregated_status("bc1qSELLER.farm").await.unwrap();
-    assert_eq!(st.routing, "idle", "precondition: the switch to B failed");
+    assert!(m2.open("bc1qSELLER.farm", 1).await.is_err());
+    await_closed(&mut m1).await;
 
-    // B comes up on the reserved address.
-    let pool_b = TcpListener::bind(&b_addr).await.unwrap();
-    let (b_tx, _b_rx) = mpsc::unbounded_channel::<u32>();
-    tokio::spawn(mock_pool_multi(
-        pool_b,
-        vec![0xBB; 8],
-        99,
-        NoiseKeys::generate(),
-        b_tx,
-    ));
-
-    // The retry lands the rig on B without any member reconnecting.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let st = registry.aggregated_status("bc1qSELLER.farm").await.unwrap();
-        if st.routing == "rented" {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "rig never switched to the rental after B came up (routing={})",
-            st.routing
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    // A member coming back after the forced reconnect lands on B.
+    b_up.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut m3 = MockMiner::connect(proxy_addr).await.unwrap();
     m3.setup().await.unwrap();
     let (_c3, p3) = m3.open("bc1qSELLER.farm", 1).await.unwrap();
@@ -4876,11 +3621,10 @@ async fn await_closed(miner: &mut MockMiner) {
 }
 
 #[tokio::test]
-async fn new_pools_under_a_running_order_reach_the_rig_only_once_it_is_retired() {
-    // The rig is routed to the order by its id. With the order's pools
-    // replaced, a reconnect alone finds the rig still routed to that order and
-    // bundles back onto the replaced pool; retiring the rig makes the
-    // reconnect build a fresh one from the order.
+async fn new_pools_under_a_running_order_reach_the_rig_once_it_is_retired() {
+    // The rig is routed to the order by its id, so with the order's pools
+    // replaced nothing about it looks stale. Retired, the reconnect builds a
+    // fresh one from the order.
     let pool_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a_addr = pool_a.local_addr().unwrap();
     let pool_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4950,22 +3694,12 @@ async fn new_pools_under_a_running_order_reach_the_rig_only_once_it_is_retired()
         .unwrap()
         .unwrap();
 
-    // A reconnect alone: back onto the replaced pool.
-    for s in registry.get_all(worker).await {
-        s.force_reconnect();
-    }
+    // Retired: the miner is dropped and its reconnect opens on the new pool.
+    assert!(sv2_rigs.retire(&registry, worker).await);
     await_closed(&mut m1).await;
     let mut m2 = MockMiner::connect(proxy_addr).await.unwrap();
     m2.setup().await.unwrap();
     let (_c, p) = m2.open(worker, 1).await.unwrap();
-    assert_eq!(p, vec![0xAA; 8], "the rig still holds the replaced pool");
-
-    // Retired: the miner is dropped and its reconnect opens on the new pool.
-    assert!(sv2_rigs.retire(&registry, worker).await);
-    await_closed(&mut m2).await;
-    let mut m3 = MockMiner::connect(proxy_addr).await.unwrap();
-    m3.setup().await.unwrap();
-    let (_c, p) = m3.open(worker, 1).await.unwrap();
     assert_eq!(
         p,
         vec![0xBB; 8],
@@ -6597,4 +5331,33 @@ async fn a_rig_without_miners_is_not_reconnected_and_the_next_miner_gets_a_fresh
         let connects = connects.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(connects, round, "one connection per miner");
     }
+}
+
+#[tokio::test]
+async fn a_miner_does_not_join_a_rig_whose_miners_were_sent_away() {
+    let ctx = sv2_ctx().await;
+    let pool = spawn_mock_pool(0xAA).await;
+    register_rig(&ctx.sellers, RIG, pool.clone()).await;
+    let rigs = ctx.sv2_rigs.clone();
+    let addr = spawn_sv2_proxy(ctx).await;
+    let mut miner = MockMiner::connect(addr).await.unwrap();
+    miner.setup().await.unwrap();
+    miner.open(RIG, 1).await.unwrap();
+    let old = loop {
+        match rigs.get(RIG).await {
+            Some(rig) => break rig,
+            None => tokio::task::yield_now().await,
+        }
+    };
+    // As after a dropped pool came back: its miners are told, and still there
+    // when the next one arrives.
+    old.inner.lock().await.upstream_alive = false;
+    assert!(
+        !old.is_stale(None, Some(&pool)).await,
+        "waiting for the pool"
+    );
+    old.force_reconnect();
+    assert!(old.is_stale(None, Some(&pool)).await);
+    assert_eq!(first_channel_within(addr, 3).await, vec![0xAA; 8]);
+    assert!(old.inner.lock().await.retired);
 }
