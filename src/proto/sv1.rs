@@ -135,23 +135,49 @@ impl RpcMessage {
         Self::request(
             json!(1),
             "mining.configure",
-            json!([["version-rolling"], {"version-rolling.mask": version_rolling_mask_hex()}]),
+            json!([["version-rolling"], {"version-rolling.mask": format!("{VERSION_ROLLING_MASK:08x}")}]),
         )
     }
 
-    /// The version-rolling mask a pool granted in its `mining.configure` reply:
-    /// `None` if it refused version rolling, the default mask if it granted it
-    /// without naming one.
-    fn granted_version_mask(&self) -> Option<u32> {
-        let r = self.result.as_ref()?;
-        if r.get("version-rolling")?.as_bool() != Some(true) {
+    /// A pool's answer to [`Self::version_rolling_configure`].
+    fn version_rolling(&self) -> VersionRolling {
+        let answer = |key| self.result.as_ref().and_then(|r| r.get(key));
+        if answer("version-rolling").and_then(Value::as_bool) != Some(true) {
+            return VersionRolling::Refused;
+        }
+        let mask = answer("version-rolling.mask")
+            .and_then(Value::as_str)
+            .and_then(|s| u32::from_str_radix(s, 16).ok());
+        // Granted without naming a mask: the one asked for.
+        VersionRolling::Granted(mask.unwrap_or(VERSION_ROLLING_MASK) & VERSION_ROLLING_MASK)
+    }
+
+    /// The answer to a miner's `mining.configure`: it may roll the bits of
+    /// `mask`.
+    pub fn configured(id: Option<Value>, mask: u32) -> Self {
+        let result = match mask {
+            0 => json!({"version-rolling": false}),
+            _ => json!({"version-rolling": true, "version-rolling.mask": format!("{mask:08x}")}),
+        };
+        Self::response(id, result)
+    }
+
+    /// The bits of a `mining.set_version_mask`, as far as the proxy lets miners
+    /// roll them.
+    pub fn version_mask(&self) -> Option<u32> {
+        if self.method.as_deref() != Some("mining.set_version_mask") {
             return None;
         }
-        let mask = r
-            .get("version-rolling.mask")
-            .and_then(|v| v.as_str())
-            .and_then(|s| u32::from_str_radix(s, 16).ok());
-        Some(mask.unwrap_or(VERSION_ROLLING_MASK))
+        let mask = self.params.as_ref()?.get(0)?.as_str()?;
+        let mask = u32::from_str_radix(mask, 16).ok()?;
+        Some(mask & VERSION_ROLLING_MASK)
+    }
+
+    /// `mining.set_version_mask` (server → miner): from now on roll the bits of
+    /// `mask`.
+    pub fn set_version_mask(mask: u32) -> Self {
+        let mask = json!([format!("{mask:08x}")]);
+        Self::request(Value::Null, "mining.set_version_mask", mask)
     }
 
     /// `mining.set_extranonce` notification (server → miner) — used on an
@@ -176,9 +202,28 @@ impl RpcMessage {
     }
 }
 
-/// [`VERSION_ROLLING_MASK`] as the 8-digit hex string SV1 carries it in.
-pub fn version_rolling_mask_hex() -> String {
-    format!("{VERSION_ROLLING_MASK:08x}")
+/// What a pool said to version rolling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VersionRolling {
+    /// The bits it lets miners roll.
+    Granted(u32),
+    Refused,
+    /// It left the question unanswered.
+    #[default]
+    Silent,
+}
+
+impl VersionRolling {
+    /// The bits a miner may roll there. Of a pool that says nothing that is all
+    /// of them: a miner would have rolled them without the proxy too, and many
+    /// can do nothing else.
+    pub fn mask(self) -> u32 {
+        match self {
+            VersionRolling::Granted(mask) => mask,
+            VersionRolling::Refused => 0,
+            VersionRolling::Silent => VERSION_ROLLING_MASK,
+        }
+    }
 }
 
 /// A connected SV1 pool, positioned after the handshake.
@@ -188,9 +233,7 @@ pub struct PoolConn {
     /// The pool's extranonce1, hex as it came in the subscribe result.
     pub extranonce1: String,
     pub extranonce2_size: u32,
-    /// The version-rolling mask the pool granted in reply to `configure`;
-    /// `None` when no `configure` was sent or the pool refused version rolling.
-    pub version_mask: Option<u32>,
+    pub version_rolling: VersionRolling,
     /// Notifications (`set_difficulty`/`notify`) the pool sent during the
     /// handshake, in order and newline-terminated. They carry the initial
     /// difficulty and first job, so the caller must deliver them: without them
@@ -198,8 +241,8 @@ pub struct PoolConn {
     pub prelude: Vec<String>,
 }
 
-/// Connect to an SV1 pool and run `configure` (when given) → `subscribe` →
-/// `authorize` (when `authorize_as` is given).
+/// Connect to an SV1 pool and run `configure` → `subscribe` → `authorize` (when
+/// `authorize_as` is given).
 ///
 /// `authorize_as` is the worker the connection authorizes as. The caller
 /// submits shares under the same name: strict pools (e.g. ckpool) reject a
@@ -210,10 +253,9 @@ pub struct PoolConn {
 pub async fn connect_pool(
     target: &UpstreamTarget,
     authorize_as: Option<&str>,
-    configure: Option<&RpcMessage>,
 ) -> anyhow::Result<PoolConn> {
     let tcp = super::connect_tcp(&target.url).await?;
-    handshake_over(tcp, target, authorize_as, configure).await
+    handshake_over(tcp, target, authorize_as).await
 }
 
 /// The pool gave no SV1 answer to the first request, so it may speak SV2. Any
@@ -229,30 +271,26 @@ pub async fn handshake_over(
     tcp: TcpStream,
     target: &UpstreamTarget,
     authorize_as: Option<&str>,
-    configure: Option<&RpcMessage>,
 ) -> anyhow::Result<PoolConn> {
     let (r, mut write) = tcp.into_split();
     let mut read = Lines::new(r, POOL_LINE);
     let mut prelude: Vec<String> = Vec::new();
 
-    let version_mask = match configure {
-        Some(cfg) => {
-            write.write_all(cfg.to_line().as_bytes()).await?;
-            first_response(&mut read, &mut prelude)
-                .await?
-                .granted_version_mask()
-        }
-        None => None,
-    };
-
+    // Sent together, so that a pool that ignores `mining.configure` still
+    // answers something. Which answer is which shows in the id, or, from a pool
+    // that is careless with ids, in what it holds.
+    let configure = RpcMessage::version_rolling_configure();
     let sub = RpcMessage::request(json!(2), "mining.subscribe", json!(["bp-proxy"]));
-    write.write_all(sub.to_line().as_bytes()).await?;
-    let sub_resp = match configure {
-        Some(_) => read_response(&mut read, &mut prelude, LOGIN_TIMEOUT).await?,
-        None => first_response(&mut read, &mut prelude).await?,
-    };
+    let hello = configure.to_line() + &sub.to_line();
+    write.write_all(hello.as_bytes()).await?;
+    let mut configured: Option<VersionRolling> = None;
+    let mut answer = first_response(&mut read, &mut prelude).await?;
+    if answer.id != sub.id && parse_subscribe_result(&answer).is_none() {
+        configured = Some(answer.version_rolling());
+        answer = read_response(&mut read, &mut prelude, LOGIN_TIMEOUT).await?;
+    }
     let (extranonce1, extranonce2_size) =
-        parse_subscribe_result(&sub_resp).ok_or_else(|| anyhow::anyhow!("bad subscribe result"))?;
+        parse_subscribe_result(&answer).ok_or_else(|| anyhow::anyhow!("bad subscribe result"))?;
 
     if let Some(worker) = authorize_as {
         let auth = RpcMessage::request(
@@ -261,9 +299,13 @@ pub async fn handshake_over(
             json!([worker, target.password]),
         );
         write.write_all(auth.to_line().as_bytes()).await?;
-        read_response(&mut read, &mut prelude, LOGIN_TIMEOUT)
-            .await?
-            .check_authorized()?;
+        let mut answer = read_response(&mut read, &mut prelude, LOGIN_TIMEOUT).await?;
+        let decided = answer.result.as_ref().is_some_and(Value::is_boolean);
+        if configured.is_none() && answer.id != auth.id && !decided {
+            configured = Some(answer.version_rolling());
+            answer = read_response(&mut read, &mut prelude, LOGIN_TIMEOUT).await?;
+        }
+        answer.check_authorized()?;
     }
 
     Ok(PoolConn {
@@ -271,7 +313,7 @@ pub async fn handshake_over(
         write,
         extranonce1,
         extranonce2_size,
-        version_mask,
+        version_rolling: configured.unwrap_or(VersionRolling::Silent),
         prelude,
     })
 }
@@ -389,6 +431,59 @@ mod tests {
     /// them in `prelude` (so the relay can forward them) and still return the
     /// response — dropping them leaves the miner at "diff 0" → every share
     /// rejected as "Difficulty too low".
+    /// Handshake with a pool that answers the hello and the login with these
+    /// lines.
+    async fn handshake_with(
+        hello: &'static str,
+        login: &'static str,
+    ) -> anyhow::Result<VersionRolling> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = UpstreamTarget {
+            url: listener.local_addr().unwrap().to_string(),
+            ..Default::default()
+        };
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (r, mut w) = sock.into_split();
+            let mut lines = Lines::new(r, POOL_LINE);
+            for (asked, answer) in [(2, hello), (1, login)] {
+                for _ in 0..asked {
+                    lines.next_line().await.unwrap();
+                }
+                w.write_all(answer.as_bytes()).await.unwrap();
+            }
+            lines.next_line().await.unwrap();
+        });
+        let conn = connect_pool(&target, Some("w")).await?;
+        Ok(conn.version_rolling)
+    }
+
+    #[tokio::test]
+    async fn answers_are_told_apart_whatever_their_ids() {
+        use VersionRolling::*;
+        const GRANT: &str = r#"{"id":1,"result":{"version-rolling":true,"version-rolling.mask":"00c00000"},"error":null}"#;
+        const NO_ID: &str = r#"{"id":null,"result":null,"error":[-3,"Method not found",null]}"#;
+        const SUB: &str = r#"{"id":"2","result":[[],"deadbeef",4],"error":null}"#;
+        const AUTH: &str = r#"{"id":"3","result":true,"error":null}"#;
+        let text = |lines: &[&str]| -> &'static str {
+            let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            text.leak()
+        };
+        for (hello, login, want) in [
+            (text(&[GRANT, SUB]), text(&[AUTH]), Granted(0x00c0_0000)),
+            (text(&[NO_ID, SUB]), text(&[AUTH]), Refused),
+            (text(&[SUB]), text(&[AUTH]), Silent),
+            (text(&[SUB, GRANT]), text(&[AUTH]), Granted(0x00c0_0000)),
+            (text(&[SUB, NO_ID]), text(&[AUTH]), Refused),
+        ] {
+            let got = handshake_with(hello, login).await;
+            assert_eq!(got.unwrap(), want, "{hello}");
+        }
+        let refused = r#"{"id":3,"result":null,"error":[24,"Unauthorized",null]}"#;
+        let err = handshake_with(text(&[SUB]), text(&[refused])).await;
+        assert!(err.unwrap_err().is::<crate::proto::LoginRefused>());
+    }
+
     #[tokio::test]
     async fn read_response_keeps_handshake_notifications() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

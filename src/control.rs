@@ -38,6 +38,14 @@ pub fn accept_ratio_low(accepted: u64, submitted: u64) -> bool {
         && accept_ratio(accepted, submitted) < ACCEPT_RATIO_THRESHOLD
 }
 
+/// What a miner speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Sv1,
+    Sv2,
+}
+
 /// API-facing snapshot of a live session.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SessionStatus {
@@ -60,8 +68,7 @@ pub struct SessionStatus {
     /// True when the accept-ratio is suspiciously low (possible pool
     /// under-reporting or a misbehaving miner).
     pub accept_ratio_low: bool,
-    /// `"sv1"` or `"sv2"`.
-    pub protocol: &'static str,
+    pub protocol: Protocol,
 }
 
 /// A live session of either protocol, addressable by the registry/control API.
@@ -124,10 +131,10 @@ impl AnySession {
         }
     }
 
-    fn protocol(&self) -> &'static str {
+    pub fn protocol(&self) -> Protocol {
         match self {
-            AnySession::Sv1(_) => "sv1",
-            AnySession::Sv2(_) => "sv2",
+            AnySession::Sv1(_) => Protocol::Sv1,
+            AnySession::Sv2(_) => Protocol::Sv2,
         }
     }
 
@@ -201,7 +208,8 @@ pub async fn supervise_upstream(session: AnySession, mut died_rx: mpsc::Unbounde
         }
         warn!(
             gen,
-            protocol, "upstream dropped — reconnecting/failing over"
+            ?protocol,
+            "upstream dropped — reconnecting/failing over"
         );
         let mut backoff = Duration::from_millis(500);
         while let Some(routing) = session.routing_if_active(gen).await {
@@ -214,12 +222,13 @@ pub async fn supervise_upstream(session: AnySession, mut died_rx: mpsc::Unbounde
                     session.force_reconnect();
                     info!(
                         gen,
-                        protocol, "upstream re-established after drop — reconnecting miners"
+                        ?protocol,
+                        "upstream re-established after drop — reconnecting miners"
                     );
                     break;
                 }
                 Err(e) => {
-                    warn!(protocol, error = %e, "upstream reconnect failed; backing off");
+                    warn!(?protocol, error = %e, "upstream reconnect failed; backing off");
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                 }

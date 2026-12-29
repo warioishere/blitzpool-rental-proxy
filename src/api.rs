@@ -181,7 +181,7 @@ fn pool_url(raw: &str) -> Result<String, ApiError> {
 }
 
 /// A pool's SV2 authority key as sent by the caller, empty meaning none. One that
-/// is no key fails every connect, long after the caller could still see why.
+/// is no key fails every SV2 connect, long after the caller could still see why.
 fn authority(raw: Option<String>) -> Result<Option<String>, ApiError> {
     let key = raw.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     parse_authority(&key).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -585,6 +585,7 @@ async fn probe(
         primary,
         &identity,
         fallback.zip(fallback_identity.as_deref()),
+        s.registry.protocol(worker).await,
         s.chain.as_deref(),
     )
     .await

@@ -16,10 +16,11 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::chain::Electrum;
+use crate::control::Protocol;
 use crate::proto::sv1;
 use crate::proto::sv2::relay::codec::{parse_new_extended_job, parse_set_new_prev_hash};
 use crate::proto::sv2::relay::{open_on, probe_sv2, ProbeFailure, Read, Write};
-use crate::proto::{translate, LoginRefused};
+use crate::proto::{connect_tcp, translate, LoginRefused};
 use crate::session::UpstreamTarget;
 
 /// Upper bound for reaching a pool, logging in and receiving its first job.
@@ -67,8 +68,8 @@ fn refuse(code: RefusalCode, detail: impl Into<String>) -> PoolRefusal {
 /// What a pool's first job says about the chain it mines.
 #[derive(Debug, Clone)]
 pub struct PoolJob {
-    /// `"sv1"` or `"sv2"`.
-    pub protocol: &'static str,
+    /// What the pool spoke.
+    pub protocol: Protocol,
     /// The height of the block the job builds (BIP34).
     pub height: u64,
     /// The block the job builds on.
@@ -78,15 +79,17 @@ pub struct PoolJob {
 /// Probe a rental's pools at once: the primary and, when given, the fallback,
 /// each with the worker identity the rental would log in as there. Every pool
 /// named must pass; a failure names the pool (`"primary"` or `"fallback"`).
+/// `miner` as in [`probe_pool`].
 pub async fn probe_pools(
     primary: &UpstreamTarget,
     primary_identity: &str,
     fallback: Option<(&UpstreamTarget, &str)>,
+    miner: Option<Protocol>,
     chain: Option<&Electrum>,
 ) -> Result<(), (&'static str, PoolRefusal)> {
-    let (p, f) = tokio::join!(probe_pool(primary, primary_identity, chain), async {
+    let (p, f) = tokio::join!(probe_pool(primary, primary_identity, miner, chain), async {
         match fallback {
-            Some((t, identity)) => Some(probe_pool(t, identity, chain).await),
+            Some((t, identity)) => Some(probe_pool(t, identity, miner, chain).await),
             None => None,
         }
     });
@@ -98,14 +101,24 @@ pub async fn probe_pools(
 }
 
 /// Probe one pool. `identity` is the worker it is logged in as, the one the
-/// rental would use.
+/// rental would use, and `miner` what the rig speaks, if one is connected: the
+/// relays try a pool in that protocol first.
 pub async fn probe_pool(
     target: &UpstreamTarget,
     identity: &str,
+    miner: Option<Protocol>,
     chain: Option<&Electrum>,
 ) -> Result<PoolJob, PoolRefusal> {
     let result: Result<PoolJob, PoolRefusal> = async {
-        let job = first_job(target, identity, Instant::now() + POOL_TIMEOUT).await?;
+        let deadline = Instant::now() + POOL_TIMEOUT;
+        let job = tokio::time::timeout(POOL_TIMEOUT, first_job(target, identity, miner, deadline))
+            .await
+            .unwrap_or_else(|_| {
+                Err(refuse(
+                    RefusalCode::NoJob,
+                    "no job within the time a pool gets",
+                ))
+            })?;
         if let Some(chain) = chain {
             check_chain(&job, chain).await?;
         }
@@ -115,7 +128,7 @@ pub async fn probe_pool(
     match &result {
         Ok(job) => info!(
             url = %target.url,
-            protocol = job.protocol,
+            protocol = ?job.protocol,
             height = job.height,
             "pool probe passed"
         ),
@@ -124,19 +137,37 @@ pub async fn probe_pool(
     result
 }
 
-/// Connect like a rental does (SV2 first, an SV1 pool is reached when the
-/// SV2 setup fails on an open connection), log in, return the first job.
+/// Connect as the relay of a `miner` does, log in, return the first job.
 async fn first_job(
     target: &UpstreamTarget,
     identity: &str,
+    miner: Option<Protocol>,
     deadline: Instant,
 ) -> Result<PoolJob, PoolRefusal> {
+    let unreachable = |e| refuse(RefusalCode::Unreachable, format!("{e:#}"));
+    if miner == Some(Protocol::Sv1) {
+        let tcp = connect_tcp(&target.url).await.map_err(unreachable)?;
+        let handshake = sv1::handshake_over(tcp, target, Some(identity));
+        match tokio::time::timeout(left(deadline, POOL_TIMEOUT), handshake).await {
+            Ok(Err(e)) if e.is::<sv1::NotSv1>() => {}
+            other => return sv1_first_job(other, deadline).await,
+        }
+    }
     match probe_sv2(target).await {
         Ok((read, write)) => sv2_first_job(read, write, identity, deadline).await,
-        Err(ProbeFailure::Unreachable(e)) => {
-            Err(refuse(RefusalCode::Unreachable, format!("{e:#}")))
+        Err(ProbeFailure::Unreachable(e)) => Err(unreachable(e)),
+        Err(ProbeFailure::NotSv2(e)) => {
+            // An SV2 miner is not taken to SV1 on a pool with a key.
+            let sv2_only = miner == Some(Protocol::Sv1)
+                || (miner == Some(Protocol::Sv2) && target.authority_pubkey.is_some());
+            if sv2_only {
+                let detail = format!("no Stratum V2 setup: {e:#}");
+                return Err(refuse(RefusalCode::NotStratum, detail));
+            }
+            let handshake = sv1::connect_pool(target, Some(identity));
+            let handshake = tokio::time::timeout(left(deadline, POOL_TIMEOUT), handshake);
+            sv1_first_job(handshake.await, deadline).await
         }
-        Err(ProbeFailure::NotSv2(_)) => sv1_first_job(target, identity, deadline).await,
     }
 }
 
@@ -157,16 +188,11 @@ fn left(deadline: Instant, cap: Duration) -> Duration {
     deadline.saturating_duration_since(Instant::now()).min(cap)
 }
 
+/// The first job of the pool behind an SV1 `handshake`.
 async fn sv1_first_job(
-    target: &UpstreamTarget,
-    identity: &str,
+    handshake: Result<anyhow::Result<sv1::PoolConn>, tokio::time::error::Elapsed>,
     deadline: Instant,
 ) -> Result<PoolJob, PoolRefusal> {
-    let handshake = tokio::time::timeout(
-        left(deadline, POOL_TIMEOUT),
-        sv1::connect_pool(target, Some(identity), None),
-    )
-    .await;
     let mut conn = match handshake {
         Ok(Ok(conn)) => conn,
         Ok(Err(e)) => {
@@ -174,16 +200,11 @@ async fn sv1_first_job(
                 Some(r) => refuse(RefusalCode::AuthRefused, r.0.clone()),
                 None => refuse(
                     RefusalCode::NotStratum,
-                    format!("no Stratum V2 setup and no Stratum V1 handshake: {e:#}"),
+                    format!("no Stratum handshake: {e:#}"),
                 ),
             })
         }
-        Err(_) => {
-            return Err(refuse(
-                RefusalCode::NotStratum,
-                "no Stratum V2 setup and no Stratum V1 answer in time",
-            ))
-        }
+        Err(_) => return Err(refuse(RefusalCode::NotStratum, "no Stratum answer in time")),
     };
     provable(conn.extranonce1.len() / 2 + conn.extranonce2_size as usize)?;
     if let Some(n) = conn
@@ -191,7 +212,7 @@ async fn sv1_first_job(
         .iter()
         .find_map(|l| translate::notify_from_line(l))
     {
-        return job_from_notify(&n, "sv1");
+        return job_from_notify(&n, Protocol::Sv1);
     }
     let wait = async {
         loop {
@@ -212,7 +233,7 @@ async fn sv1_first_job(
         }
     };
     match tokio::time::timeout(left(deadline, JOB_WAIT), wait).await {
-        Ok(Ok(n)) => job_from_notify(&n, "sv1"),
+        Ok(Ok(n)) => job_from_notify(&n, Protocol::Sv1),
         Ok(Err(e)) => Err(refuse(
             RefusalCode::NoJob,
             format!("login accepted, no job: {e}"),
@@ -280,7 +301,7 @@ async fn sv2_first_job(
         }
     };
     match tokio::time::timeout(left(deadline, JOB_WAIT), wait).await {
-        Ok(Ok(n)) => job_from_notify(&n, "sv2"),
+        Ok(Ok(n)) => job_from_notify(&n, Protocol::Sv2),
         Ok(Err(e)) => Err(refuse(
             RefusalCode::NoJob,
             format!("channel open accepted, no job: {e}"),
@@ -292,7 +313,7 @@ async fn sv2_first_job(
     }
 }
 
-fn job_from_notify(n: &Notify, protocol: &'static str) -> Result<PoolJob, PoolRefusal> {
+fn job_from_notify(n: &Notify, protocol: Protocol) -> Result<PoolJob, PoolRefusal> {
     let height = bip34_height(n.coin_base1.as_ref()).ok_or_else(|| {
         refuse(
             RefusalCode::WrongChain,
@@ -389,6 +410,14 @@ pub(crate) mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
 
+    /// How a mock SV1 pool answers `mining.configure`.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) enum Rolling {
+        Grants(&'static str),
+        Refuses,
+        Ignores,
+    }
+
     /// How the mock SV1 pool behaves after `mining.authorize`.
     #[derive(Clone)]
     pub(crate) enum Sv1Pool {
@@ -405,6 +434,8 @@ pub(crate) mod tests {
         Retargets,
         /// Sends a job, and one on a new block without saying `clean_jobs`.
         QuietBlock,
+        /// Like `Silent`, with its own answer to `mining.configure`.
+        Rolls(Rolling),
         /// Accept the login and close the connection.
         HangsUp,
         /// Like `Silent`, sending this line some time after the login.
@@ -430,6 +461,10 @@ pub(crate) mod tests {
             .map(|b| format!("{b:02x}"))
             .collect()
     }
+
+    /// A coinbase around an extranonce of 8 bytes.
+    const COINB1: &str = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0c03333333";
+    const COINB2: &str = "ffffffff0100f2052a010000000000000000";
 
     fn set_difficulty(difficulty: Value) -> Value {
         json!({"id": null, "method": "mining.set_difficulty", "params": [difficulty]})
@@ -467,10 +502,18 @@ pub(crate) mod tests {
                                 _ => reply.to_string(),
                             }
                         }
-                        Some("mining.configure") => json!({"id": id, "result": {
-                            "version-rolling": true, "version-rolling.mask": "1fffe000"
-                        }, "error": null})
-                        .to_string(),
+                        Some("mining.configure") => {
+                            let mask = match &mode {
+                                Sv1Pool::Rolls(Rolling::Ignores) => continue,
+                                Sv1Pool::Rolls(Rolling::Refuses) => None,
+                                Sv1Pool::Rolls(Rolling::Grants(mask)) => Some(*mask),
+                                _ => Some("1fffe000"),
+                            };
+                            json!({"id": id, "result": {
+                                "version-rolling": mask.is_some(), "version-rolling.mask": mask
+                            }, "error": null})
+                            .to_string()
+                        }
                         Some("mining.submit") if matches!(mode, Sv1Pool::Retargets) => format!(
                             "{}\n{}",
                             json!({"id": id, "result": true, "error": null}),
@@ -487,7 +530,7 @@ pub(crate) mod tests {
                         Some("mining.authorize") => match &mode {
                             Sv1Pool::Raises => {
                                 let job = json!({"id": null, "method": "mining.notify", "params": [
-                                    "1", sv1_prevhash([0; 32]), "0200000001", "ffffffff", [],
+                                    "1", sv1_prevhash([0; 32]), COINB1, COINB2, [],
                                     "20000000", "1702f4d5", "65000000", true
                                 ]});
                                 format!(
@@ -501,7 +544,7 @@ pub(crate) mod tests {
                             Sv1Pool::Refuse => json!({"id": id, "result": false, "error": [24, "Unauthorized worker", null]}).to_string(),
                             Sv1Pool::QuietBlock => {
                                 let job = |id: &str, prev, clean| json!({"id": null, "method": "mining.notify", "params": [
-                                    id, sv1_prevhash(prev), "0200000001", "ffffffff", [],
+                                    id, sv1_prevhash(prev), COINB1, COINB2, [],
                                     "20000000", "1702f4d5", "65000000", clean
                                 ]});
                                 format!(
@@ -524,7 +567,7 @@ pub(crate) mod tests {
                                 tokio::time::sleep(Duration::from_millis(300)).await;
                                 line.to_string()
                             }
-                            Sv1Pool::Silent | Sv1Pool::Idle { .. } | Sv1Pool::Retargets => json!({"id": id, "result": true, "error": null}).to_string(),
+                            Sv1Pool::Silent | Sv1Pool::Rolls(_) | Sv1Pool::Idle { .. } | Sv1Pool::Retargets => json!({"id": id, "result": true, "error": null}).to_string(),
                             Sv1Pool::Job { height, prev } | Sv1Pool::JobFor { height, prev, .. } => {
                                 let h = height.to_le_bytes();
                                 let coinb1 = format!(
@@ -622,10 +665,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_probe_goes_the_way_of_the_rigs_relay() {
+        let job = Sv1Pool::Job {
+            height: 2,
+            prev: [0; 32],
+        };
+        let sv1 = sv1_pool(job).await;
+        let keyed = UpstreamTarget {
+            authority_pubkey: Some(NoiseKeys::generate().public_b58()),
+            ..sv1.clone()
+        };
+        let [v1, v2] = [Some(Protocol::Sv1), Some(Protocol::Sv2)];
+        for (pool, miner, passes) in [
+            (&sv1, v1, true),
+            (&sv1, v2, true),
+            (&sv1, None, true),
+            // No SV2 miner is taken to SV1 on a pool with a key.
+            (&keyed, v1, true),
+            (&keyed, v2, false),
+            (&keyed, None, true),
+        ] {
+            let probed = probe_pool(pool, "w", miner, None).await;
+            assert_eq!(probed.is_ok(), passes, "{miner:?} {probed:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_pool_whose_work_cannot_be_followed_is_refused() {
         let extranonce1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let pool = sv1_pool(Sv1Pool::Idle { extranonce1 }).await;
-        let refusal = probe_pool(&pool, "w", None).await.unwrap_err();
+        let refusal = probe_pool(&pool, "w", None, None).await.unwrap_err();
         assert!(refusal.detail.contains("34 bytes"), "{}", refusal.detail);
     }
 
@@ -636,7 +705,7 @@ pub(crate) mod tests {
         ))
         .await;
         let started = Instant::now();
-        let refusal = probe_pool(&pool, "w", None).await.unwrap_err();
+        let refusal = probe_pool(&pool, "w", None, None).await.unwrap_err();
         assert!(
             refusal.detail.contains("client.reconnect"),
             "{}",
@@ -653,10 +722,10 @@ pub(crate) mod tests {
         })
         .await;
         let chain = electrum_at_block1().await;
-        let job = probe_pool(&pool, "bc1qBUYER.rig-bp-proxy", Some(&chain))
+        let job = probe_pool(&pool, "bc1qBUYER.rig-bp-proxy", None, Some(&chain))
             .await
             .unwrap();
-        assert_eq!(job.protocol, "sv1");
+        assert_eq!(job.protocol, Protocol::Sv1);
         assert_eq!(job.height, 2);
         assert_eq!(job.prev_hash.to_byte_array(), block1_hash());
     }
@@ -669,7 +738,9 @@ pub(crate) mod tests {
         })
         .await;
         let chain = electrum_at_block1().await;
-        let r = probe_pool(&pool, "w", Some(&chain)).await.unwrap_err();
+        let r = probe_pool(&pool, "w", None, Some(&chain))
+            .await
+            .unwrap_err();
         assert_eq!(r.code, RefusalCode::WrongChain);
         assert!(r.detail.contains("2430000"), "{}", r.detail);
     }
@@ -682,7 +753,9 @@ pub(crate) mod tests {
         })
         .await;
         let chain = electrum_at_block1().await;
-        let r = probe_pool(&pool, "w", Some(&chain)).await.unwrap_err();
+        let r = probe_pool(&pool, "w", None, Some(&chain))
+            .await
+            .unwrap_err();
         assert_eq!(r.code, RefusalCode::WrongChain);
         assert!(r.detail.contains("Bitcoin block 1 is"), "{}", r.detail);
     }
@@ -690,7 +763,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_refused_login_carries_the_pools_reason() {
         let pool = sv1_pool(Sv1Pool::Refuse).await;
-        let r = probe_pool(&pool, "w", None).await.unwrap_err();
+        let r = probe_pool(&pool, "w", None, None).await.unwrap_err();
         assert_eq!(r.code, RefusalCode::AuthRefused);
         assert!(r.detail.contains("Unauthorized worker"), "{}", r.detail);
     }
@@ -698,7 +771,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_pool_that_sends_no_job_is_refused() {
         let pool = sv1_pool(Sv1Pool::Silent).await;
-        let r = probe_pool(&pool, "w", None).await.unwrap_err();
+        let r = probe_pool(&pool, "w", None, None).await.unwrap_err();
         assert_eq!(r.code, RefusalCode::NoJob);
     }
 
@@ -707,7 +780,9 @@ pub(crate) mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-        let r = probe_pool(&target(addr), "w", None).await.unwrap_err();
+        let r = probe_pool(&target(addr), "w", None, None)
+            .await
+            .unwrap_err();
         assert_eq!(r.code, RefusalCode::Unreachable);
     }
 
@@ -720,7 +795,9 @@ pub(crate) mod tests {
                 let _ = sock.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             }
         });
-        let r = probe_pool(&target(addr), "w", None).await.unwrap_err();
+        let r = probe_pool(&target(addr), "w", None, None)
+            .await
+            .unwrap_err();
         assert_eq!(r.code, RefusalCode::NotStratum);
     }
 
@@ -738,8 +815,8 @@ pub(crate) mod tests {
             50,
             tx,
         ));
-        let job = probe_pool(&target(addr), "w", None).await.unwrap();
-        assert_eq!(job.protocol, "sv2");
+        let job = probe_pool(&target(addr), "w", None, None).await.unwrap();
+        assert_eq!(job.protocol, Protocol::Sv2);
         assert_eq!(job.height, 0x33_3333);
         assert_eq!(job.prev_hash.to_byte_array(), [0x11; 32]);
     }
@@ -765,7 +842,7 @@ pub(crate) mod tests {
         })
         .await;
         let fallback = sv1_pool(Sv1Pool::Refuse).await;
-        let (pool, r) = probe_pools(&primary, "w", Some((&fallback, "w")), None)
+        let (pool, r) = probe_pools(&primary, "w", Some((&fallback, "w")), None, None)
             .await
             .unwrap_err();
         assert_eq!(pool, "fallback");

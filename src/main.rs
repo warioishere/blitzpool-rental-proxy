@@ -66,6 +66,17 @@ async fn main() -> anyhow::Result<()> {
         None => warn!("RENTAL_PROXY_ELECTRUM unset — the pool probe does not check the chain"),
     }
 
+    // Both ports before the database: with one of them taken another proxy is
+    // running, and two must not end the same rentals.
+    let listener = TcpListener::bind(&cfg.listen)
+        .await
+        .with_context(|| format!("bind {}", cfg.listen))?;
+    let api_addr = std::env::var("RENTAL_PROXY_API").unwrap_or_else(|_| "127.0.0.1:8080".into());
+    let api_listener = TcpListener::bind(&api_addr)
+        .await
+        .with_context(|| format!("bind HTTP API {api_addr}"))?;
+    info!(addr = %api_addr, "HTTP API listening");
+
     let registry = registry::Registry::new();
 
     // Persistent state (rigs + orders) in one embedded SQLite file.
@@ -106,11 +117,6 @@ async fn main() -> anyhow::Result<()> {
         sv2_rigs.clone(),
         chain.clone(),
     );
-    let api_addr = std::env::var("RENTAL_PROXY_API").unwrap_or_else(|_| "127.0.0.1:8080".into());
-    let api_listener = TcpListener::bind(&api_addr)
-        .await
-        .with_context(|| format!("bind HTTP API {api_addr}"))?;
-    info!(addr = %api_addr, "HTTP API listening");
     let api = tokio::spawn(api::serve(
         api_listener,
         api::AppState {
@@ -123,10 +129,6 @@ async fn main() -> anyhow::Result<()> {
             sv2_rigs: sv2_rigs.clone(),
         },
     ));
-
-    let listener = TcpListener::bind(&cfg.listen)
-        .await
-        .with_context(|| format!("bind {}", cfg.listen))?;
 
     let booked = orders.clone();
     let ctx = ProxyContext {

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
 
-use crate::control::{accept_ratio, accept_ratio_low, SessionStatus};
+use crate::control::{accept_ratio, accept_ratio_low, Protocol, SessionStatus};
 
 /// Difficulty-1 share = 2^32 hashes.
 pub const DIFF1_HASHES: f64 = 4_294_967_296.0;
@@ -168,9 +168,6 @@ impl Delivery {
         for _ in 0..acked.left_out {
             orders.note_rejected(order_id, LEFT_OUT.into(), true);
         }
-        if by_gate && acked.unproven {
-            orders.note_unproven(order_id);
-        }
     }
 
     /// Feed the hashrate window one measured share, credited at the
@@ -200,7 +197,7 @@ impl Delivery {
         worker: &str,
         routing: &Routing,
         upstream_url: &str,
-        protocol: &'static str,
+        protocol: Protocol,
     ) -> SessionStatus {
         SessionStatus {
             worker: worker.to_string(),
@@ -238,6 +235,9 @@ pub fn live_rental(routing: &Routing, upstream_alive: bool) -> Option<&str> {
 /// proxy gave each. The proxy numbers them itself: an answer is worth money, and
 /// a miner that picked the numbers could have it matched to another share.
 pub type Unanswered<T> = VecDeque<(u32, T)>;
+
+/// The first number given, above those of the proxy's own SV1 handshake.
+pub const FIRST_REQUEST_ID: u32 = 10;
 
 /// How many unanswered requests are kept: far more than a pool leaves open that
 /// answers at all.
@@ -282,8 +282,6 @@ pub struct Acked {
     pub shares: u64,
     /// Proven shares it settled without accepting them.
     pub left_out: u64,
-    /// Whether it accepted shares the gate could not prove.
-    pub unproven: bool,
 }
 
 impl Acked {
@@ -298,7 +296,6 @@ impl Acked {
             work: accepted.iter().map(|share| share.billed).sum(),
             shares: accepted.len() as u64,
             left_out: left_out.iter().filter(|share| share.proven).count() as u64,
-            unproven: accepted.iter().any(|share| !share.proven),
         }
     }
 }
@@ -322,15 +319,15 @@ pub const HANGS_UP: &str = "connections that end right after the login";
 pub const SHORT_LIVED: Duration = Duration::from_secs(30);
 
 /// Why such a pool is left.
-const UNPROVABLE: &str = "an extranonce longer than 32 bytes";
+const UNPROVABLE: &str = "work the proxy cannot follow";
 
 /// Why the session must leave the rental pool it sends a share to, if it must:
-/// `billed` is what the share is worth there, and `by_gate` whether the gate can
-/// prove it. A pool the gate cannot follow could pay what it likes, unseen. On
-/// a seller's own pool nobody is billed, so it may be as it likes.
-pub fn must_leave(routing: &Routing, billed: f64, by_gate: bool) -> Option<&'static str> {
+/// `billed` is what the share is worth there, and `followed` whether the gate can
+/// follow the pool's job. One it cannot follow could pay what it likes, unseen.
+/// On a seller's own pool nobody is billed, so it may be as it likes.
+pub fn must_leave(routing: &Routing, billed: f64, followed: bool) -> Option<&'static str> {
     routing.order_id()?;
-    if !by_gate {
+    if !followed {
         return Some(UNPROVABLE);
     }
     (billed < MIN_RENTAL_DIFFICULTY).then_some(TOO_EASY)
@@ -498,7 +495,7 @@ mod delivery_tests {
         let rented = Routing::Rented {
             order_id: "o1".into(),
         };
-        let st = d.status("w", &rented, "pool:3333", "sv2");
+        let st = d.status("w", &rented, "pool:3333", Protocol::Sv2);
         assert_eq!(st.delivered_work, 512.0);
         assert_eq!(st.accepted_shares, 2);
         assert_eq!(st.submitted_shares, 2);
@@ -514,13 +511,13 @@ mod delivery_tests {
         // share alone moves the hashrate, not the bill.
         let mut billed = Delivery::new();
         assert!(billed.accepted(1_000_000.0, 1, "w"));
-        let st = billed.status("w", &Routing::Idle, "pool:3333", "sv2");
+        let st = billed.status("w", &Routing::Idle, "pool:3333", Protocol::Sv2);
         assert_eq!(st.hashrate_hs, 0.0);
         assert_eq!(st.delivered_work, 1_000_000.0);
 
         let mut measured = Delivery::new();
         measured.measured(4096.0, live_rental(&Routing::Idle, true), &orders);
-        let st = measured.status("w", &Routing::Idle, "pool:3333", "sv2");
+        let st = measured.status("w", &Routing::Idle, "pool:3333", Protocol::Sv2);
         assert!(st.hashrate_hs > 0.0);
         assert_eq!(st.delivered_work, 0.0);
     }
@@ -578,7 +575,7 @@ mod delivery_tests {
     fn a_share_of_unknown_difficulty_books_nothing() {
         let mut d = Delivery::new();
         assert!(!d.accepted(0.0, 1, "w"));
-        let st = d.status("w", &Routing::Idle, "pool:3333", "sv1");
+        let st = d.status("w", &Routing::Idle, "pool:3333", Protocol::Sv1);
         assert_eq!(st.accepted_shares, 0);
         assert_eq!(st.delivered_work, 0.0);
         assert_eq!(st.order_id, None);
@@ -660,13 +657,13 @@ mod unanswered_tests {
                 proven: *b >= 10.0,
             };
             let acked = Acked::new(billed.iter().map(worth).collect(), count);
-            (acked.work, acked.shares, acked.left_out, acked.unproven)
+            (acked.work, acked.shares, acked.left_out)
         };
-        assert_eq!(ack(&[10.0, 30.0], 2), (40.0, 2, 0, false));
-        assert_eq!(ack(&[30.0, 10.0], 1), (10.0, 1, 1, false));
-        assert_eq!(ack(&[10.0], 5), (10.0, 1, 0, false));
-        assert_eq!(ack(&[], 5), (0.0, 0, 0, false));
-        assert_eq!(ack(&[10.0, 2.0], 0), (0.0, 0, 1, false));
-        assert_eq!(ack(&[10.0, 2.0], 1), (2.0, 1, 1, true));
+        assert_eq!(ack(&[10.0, 30.0], 2), (40.0, 2, 0));
+        assert_eq!(ack(&[30.0, 10.0], 1), (10.0, 1, 1));
+        assert_eq!(ack(&[10.0], 5), (10.0, 1, 0));
+        assert_eq!(ack(&[], 5), (0.0, 0, 0));
+        assert_eq!(ack(&[10.0, 2.0], 0), (0.0, 0, 1));
+        assert_eq!(ack(&[10.0, 2.0], 1), (2.0, 1, 1));
     }
 }

@@ -64,30 +64,34 @@ impl NoiseKeys {
         Ok(k)
     }
 
-    /// Load the secret from `path`; when there is no such file, generate one
-    /// and persist it (0600).
+    /// Load the secret from `path`; when there is no such file, or an empty one,
+    /// generate a key and persist it (0600).
     fn from_file_or_create(path: &str) -> anyhow::Result<Self> {
-        match std::fs::read_to_string(path) {
-            Ok(contents) => {
-                let k = Self::from_secret_str(contents.trim())?;
-                tracing::info!(public_key = %k.public_b58(), path, "loaded persisted SV2 Noise authority key");
-                Ok(k)
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                let k = Self::generate();
-                let secret: String = k.secret().into();
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(path)?;
-                writeln!(file, "{secret}")?;
-                file.sync_all()?;
-                tracing::info!(public_key = %k.public_b58(), path, "generated + persisted SV2 Noise authority key");
-                Ok(k)
-            }
-            Err(e) => Err(e.into()),
+        let contents = match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+            contents => contents?,
+        };
+        if !contents.trim().is_empty() {
+            let k = Self::from_secret_str(contents.trim())?;
+            tracing::info!(public_key = %k.public_b58(), path, "loaded persisted SV2 Noise authority key");
+            return Ok(k);
         }
+        let k = Self::generate();
+        let secret: String = k.secret().into();
+        // Under its name only once it is whole: a part of a key would stop
+        // every later start.
+        let new = format!("{path}.new");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&new)?;
+        writeln!(file, "{secret}")?;
+        file.sync_all()?;
+        std::fs::rename(&new, path)?;
+        tracing::info!(public_key = %k.public_b58(), path, "generated + persisted SV2 Noise authority key");
+        Ok(k)
     }
 
     /// The key_utils secret wrapper (consumed by `accept_noise_connection`).
@@ -160,11 +164,12 @@ mod tests {
     }
 
     #[test]
-    fn a_new_key_file_is_private_and_an_unusable_path_is_an_error() {
+    fn a_key_for_an_empty_file_is_private_and_an_unusable_path_is_an_error() {
         use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!("srp_sv2_new_{}.b58", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "\n").unwrap();
         NoiseKeys::from_file_or_create(path.to_str().unwrap()).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().trim().is_empty());
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let _ = std::fs::remove_file(&path);

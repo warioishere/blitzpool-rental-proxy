@@ -40,7 +40,7 @@ use tracing::{debug, error, info, warn};
 use stratum_core::bitcoin::hashes::hex::FromHex;
 
 use crate::proto::lines::Lines;
-use crate::proto::sv1::{self, RpcMessage};
+use crate::proto::sv1::{self, RpcMessage, VersionRolling};
 use crate::proto::translate;
 
 use stratum_apps::network_helpers::noise_stream::{NoiseTcpReadHalf, NoiseTcpWriteHalf};
@@ -61,12 +61,12 @@ use stratum_core::sv1_api::methods::client_to_server;
 
 use super::keys::NoiseKeys;
 use super::wire::{self, Sv2Frame};
-use crate::control::{AnySession, SessionStatus};
+use crate::control::{self, AnySession, SessionStatus};
 use crate::orders::OrderStore;
 use crate::proto::{ProxyContext, LOGIN_TIMEOUT, MINER_LOGIN_TIMEOUT};
 use crate::session::{
     await_answer, must_leave, take_acked, take_one, Acked, Delivery, Routing, Unanswered,
-    UpstreamTarget, Worth, HANGS_UP, SHORT_LIVED,
+    UpstreamTarget, Worth, FIRST_REQUEST_ID, HANGS_UP, SHORT_LIVED,
 };
 use crate::share_gate::{DeviceEstimate, ShareGate, Verdict};
 
@@ -211,7 +211,9 @@ impl ProbeFailure {
         }
     }
 
-    /// The single place a failed probe is judged. `Err` = propagate, the pool is
+    /// The single place a failed probe is judged. A `target` with an authority
+    /// key is an SV2 pool: falling back to SV1, which knows no keys, would hand
+    /// the work to whoever answers on its address. Otherwise `Err` = propagate, the pool is
     /// not there and must not buy the miner a protocol downgrade; `Ok` = the pool
     /// answered and did not speak SV2, so the caller may translate.
     ///
@@ -219,11 +221,15 @@ impl ProbeFailure {
     /// With the judgement here, a third failure class forces a change in
     /// exactly one exhaustive match, and the sites keep only what legitimately
     /// differs — what they DO to translate.
-    fn allow_translation(self, url: &str) -> anyhow::Result<()> {
+    fn allow_translation(self, target: &UpstreamTarget) -> anyhow::Result<()> {
+        let url = &target.url;
         match self {
             ProbeFailure::Unreachable(e) => {
                 Err(e.context("upstream unreachable; not downgrading to SV1"))
             }
+            ProbeFailure::NotSv2(e) if target.authority_pubkey.is_some() => Err(e.context(
+                format!("{url} does not prove to be the SV2 pool of its key"),
+            )),
             ProbeFailure::NotSv2(e) => {
                 debug!(url = %url, error = %e, "upstream not SV2; using SV1 translation");
                 Ok(())
@@ -466,7 +472,7 @@ impl Channel {
             up_channel_id: down_cid,
             spec,
             unanswered: Unanswered::new(),
-            next_seq: 1,
+            next_seq: FIRST_REQUEST_ID,
             owner,
             up_group_id: 0,
             down_group_id: 0,
@@ -753,7 +759,7 @@ impl Inner {
             up_channel_id: up_cid,
             spec,
             unanswered: Unanswered::new(),
-            next_seq: 1,
+            next_seq: FIRST_REQUEST_ID,
             owner,
             up_group_id,
             down_group_id,
@@ -1148,7 +1154,7 @@ impl Sv2Session {
         let (mut read, mut write) = match probe_sv2(&target).await {
             Ok(c) => c,
             Err(f) => {
-                f.allow_translation(&target.url)?;
+                f.allow_translation(&target)?;
                 return self
                     .swap_to_sv1_translate(target, routing, generation, up_ident)
                     .await;
@@ -1208,7 +1214,7 @@ impl Sv2Session {
                 up_channel_id: info.up_channel_id,
                 spec: spec.clone(),
                 unanswered: Unanswered::new(),
-                next_seq: 1,
+                next_seq: FIRST_REQUEST_ID,
                 owner: *owner,
                 up_group_id,
                 down_group_id: *down_group_id,
@@ -1470,8 +1476,12 @@ impl Sv2Session {
 
     pub async fn status(&self) -> SessionStatus {
         let i = self.inner.lock().await;
-        i.delivery
-            .status(&i.label, &i.routing, &i.active.target.url, "sv2")
+        i.delivery.status(
+            &i.label,
+            &i.routing,
+            &i.active.target.url,
+            control::Protocol::Sv2,
+        )
     }
 
     /// The upstream of `generation` ended; if it is still the active one, its
@@ -1585,7 +1595,7 @@ struct Sv1UpConn {
     write: OwnedWriteHalf,
     extranonce1: Vec<u8>,
     extranonce2_size: u16,
-    version_mask: Option<u32>,
+    version_rolling: VersionRolling,
     /// The pool's difficulty from the handshake, `None` when it sets one only
     /// after the authorize.
     initial_diff: Option<f64>,
@@ -1605,6 +1615,7 @@ enum TranslatedJob {
 /// proxy chose when it built that job's coinbase (a Standard submit carries none).
 #[derive(Clone)]
 struct Sv1JobInfo {
+    version: u32,
     sv1_job_id: String,
     extranonce2: Option<Vec<u8>>,
 }
@@ -1615,7 +1626,7 @@ const TRANSLATED_JOBS: u32 = 64;
 /// Shared state between the two SV1-translate driver tasks.
 #[derive(Default)]
 struct Sv1UpState {
-    version_mask: Option<u32>,
+    version_rolling: VersionRolling,
     user_name: String,
     /// Extended channel (miner rolls its own extranonce) vs Standard (the proxy
     /// assembles the coinbase + folds the merkle root and rolls the extranonce2).
@@ -1642,8 +1653,9 @@ impl Sv1UpState {
         let job = self.job(share.job_id)?;
         // The session numbers the shares, so that is the request id too.
         let id = share.sequence_number.into();
+        let mask = self.rolled(share.version, job.version)?;
         let user = self.user_name.clone();
-        translate::sv2_submit_to_sv1(share, user, job.sv1_job_id, id, self.version_mask)
+        translate::sv2_submit_to_sv1(share, user, job.sv1_job_id, id, mask)
     }
 
     /// As [`Self::extended_submit`]; the extranonce2 is the one the proxy chose
@@ -1657,8 +1669,25 @@ impl Sv1UpState {
             .extranonce2
             .ok_or_else(|| anyhow!("job {} has no extranonce2", share.job_id))?;
         let id = share.sequence_number.into();
-        let (user, mask) = (self.user_name.clone(), self.version_mask);
+        let mask = self.rolled(share.version, job.version)?;
+        let user = self.user_name.clone();
         translate::sv2_standard_submit_to_sv1(share, user, job.sv1_job_id, extranonce2, id, mask)
+    }
+
+    /// The mask to send the version bits of a share with, `None` to leave them
+    /// out. A share that rolled other bits than the pool allows has a header the
+    /// pool would not arrive at.
+    fn rolled(&self, version: u32, job: u32) -> anyhow::Result<Option<u32>> {
+        let mask = self.version_rolling.mask();
+        if (version ^ job) & !mask != 0 {
+            bail!("version {version:08x} rolls more of {job:08x} than the pool allows");
+        }
+        Ok(match self.version_rolling {
+            VersionRolling::Granted(mask) => Some(mask),
+            // Without having agreed to them the pool gets them only when needed.
+            VersionRolling::Silent if version != job => Some(mask),
+            VersionRolling::Silent | VersionRolling::Refused => None,
+        })
     }
 
     fn job(&self, id: u32) -> anyhow::Result<Sv1JobInfo> {
@@ -1669,17 +1698,19 @@ impl Sv1UpState {
 
 /// Connect an SV1 pool for translation: the shared SV1 handshake with the
 /// proxy's own version-rolling `configure`, plus what the translator needs from
-/// it (granted version mask, extranonce as bytes, initial difficulty).
+/// it (granted version mask, extranonce as bytes, initial difficulty). Refuses a
+/// pool that cannot serve the channel `spec` asks for.
 async fn connect_sv1_upstream(
     target: &UpstreamTarget,
     user_identity: &str,
+    spec: &OpenSpec,
 ) -> anyhow::Result<Sv1UpConn> {
-    let conn = sv1::connect_pool(
-        target,
-        Some(user_identity),
-        Some(&RpcMessage::version_rolling_configure()),
-    )
-    .await?;
+    let conn = sv1::connect_pool(target, Some(user_identity)).await?;
+    // The miner on a Standard channel cannot be told not to roll the version.
+    let mask = conn.version_rolling.mask();
+    if !spec.is_extended() && mask != translate::VERSION_ROLLING_MASK {
+        bail!("the pool allows version bits {mask:08x} only, and a standard channel rolls more");
+    }
     let initial_diff = conn
         .prelude
         .iter()
@@ -1691,7 +1722,7 @@ async fn connect_sv1_upstream(
         extranonce2_size: conn.extranonce2_size as u16,
         read: conn.read,
         write: conn.write,
-        version_mask: conn.version_mask,
+        version_rolling: conn.version_rolling,
         initial_diff,
         prelude: conn.prelude,
     })
@@ -1804,11 +1835,14 @@ async fn handle_sv1_line(
             s.next_job_id = s.next_job_id.wrapping_add(1);
             s.job_map.remove(&jid.wrapping_sub(TRANSLATED_JOBS));
             let as_future = translate::is_new_block(&notify, &mut s.prev_hash);
-            let vra = s.version_mask.is_some();
+            // SV2 has only yes and no. Its yes covers a few bits more than SV1's
+            // mask; a share that rolls those is refused here.
+            let vra = s.version_rolling == VersionRolling::Granted(translate::VERSION_ROLLING_MASK);
             if s.extended {
                 s.job_map.insert(
                     jid,
                     Sv1JobInfo {
+                        version: notify.version.0,
                         sv1_job_id: notify.job_id.clone(),
                         extranonce2: None,
                     },
@@ -1824,6 +1858,7 @@ async fn handle_sv1_line(
                 s.job_map.insert(
                     jid,
                     Sv1JobInfo {
+                        version: notify.version.0,
                         sv1_job_id: notify.job_id.clone(),
                         extranonce2: Some(e2.clone()),
                     },
@@ -2023,8 +2058,8 @@ impl Sv2Session {
                     .await
             }
             Err(f) => {
-                f.allow_translation(&target.url)?;
-                let conn = connect_sv1_upstream(&target, &up_ident).await?;
+                f.allow_translation(&target)?;
+                let conn = connect_sv1_upstream(&target, &up_ident, &spec).await?;
                 self.install_sv1_translate_initial(conn, spec, up_ident, target, routing, member)
                     .await
             }
@@ -2125,7 +2160,7 @@ impl Sv2Session {
                 None => bail!("no channel to switch"),
             }
         };
-        let conn = connect_sv1_upstream(&target, &up_ident)
+        let conn = connect_sv1_upstream(&target, &up_ident, &spec)
             .await
             .map_err(|e| anyhow!("switch to {}: {e}", target.url))?;
         let pool_target = conn.initial_diff.map(translate::target_from_difficulty);
@@ -2179,7 +2214,7 @@ impl Sv2Session {
         channel: Channel,
     ) -> anyhow::Result<Vec<(u32, u32)>> {
         let state = Arc::new(Mutex::new(Sv1UpState {
-            version_mask: conn.version_mask,
+            version_rolling: conn.version_rolling,
             user_name: up_ident,
             extended: channel.spec.is_extended(),
             extranonce1: conn.extranonce1,
@@ -2271,21 +2306,25 @@ async fn watch_open(
 }
 
 /// Judge a miner's share frame with its channel's gate. Returns the verdict,
-/// the share's sequence number, and what it is billed at when the pool accepts
-/// it; anything the gate cannot read is forwarded unmeasured.
-fn judge_submit(c: &mut Channel, mt: u8, frame: &mut Sv2Frame) -> (Verdict, u32, f64) {
-    match Mining::try_from((mt, frame.payload())) {
+/// the share's sequence number, what it is billed at when the pool accepts it,
+/// and whether the gate can follow its job; anything the gate cannot read is
+/// forwarded unmeasured.
+fn judge_submit(c: &mut Channel, mt: u8, frame: &mut Sv2Frame) -> (Verdict, u32, f64, bool) {
+    let (verdict, seq, job_id, billed) = match Mining::try_from((mt, frame.payload())) {
         Ok(Mining::SubmitSharesExtended(share)) => {
             let share = share.into_owned();
             let billed = c.gate.billed(share.job_id);
-            (c.gate.check_extended(&share), share.sequence_number, billed)
+            let verdict = c.gate.check_extended(&share);
+            (verdict, share.sequence_number, share.job_id, billed)
         }
         Ok(Mining::SubmitSharesStandard(share)) => {
             let billed = c.gate.billed(share.job_id);
-            (c.gate.check_standard(&share), share.sequence_number, billed)
+            let verdict = c.gate.check_standard(&share);
+            (verdict, share.sequence_number, share.job_id, billed)
         }
-        _ => (c.gate.unplaced(), 0, c.gate.pool_difficulty()),
-    }
+        _ => return (c.gate.unplaced(), 0, c.gate.pool_difficulty(), true),
+    };
+    (verdict, seq, billed, c.gate.follows(job_id))
 }
 
 /// Apply a miner's `UpdateChannel` to its channel's gate. Returns the new
@@ -2348,14 +2387,13 @@ pub async fn handle_seller_miner_sv2(
     ctx: ProxyContext,
     keys: NoiseKeys,
 ) -> anyhow::Result<()> {
-    let login_by = tokio::time::Instant::now() + MINER_LOGIN_TIMEOUT;
     let stream = accept_noise_connection(miner, keys.public(), keys.secret(), CERT_VALIDITY)
         .await
         .map_err(|e| anyhow!("downstream noise accept: {e:?}"))?;
     let (mut down_read, down_write) = stream.into_split();
 
     // 1. Miner SetupConnection.
-    let setup = tokio::time::timeout_at(login_by, read_one(&mut down_read))
+    let setup = tokio::time::timeout(MINER_LOGIN_TIMEOUT, read_one(&mut down_read))
         .await
         .context("no SetupConnection in time")??;
     if wire::msg_type(&setup) != common::MESSAGE_TYPE_SETUP_CONNECTION {
@@ -2372,9 +2410,9 @@ pub async fn handle_seller_miner_sv2(
         .map_err(|_| anyhow!("miner writer gone"))?;
 
     // 3. Miner OpenMiningChannel → capture spec + worker.
-    let mut open_frame = tokio::time::timeout_at(login_by, read_one(&mut down_read))
-        .await
-        .context("no channel open in time")??;
+    //    No limit here: a translator connects first and opens a channel when
+    //    its first miner turns up, whenever that is.
+    let mut open_frame = read_one(&mut down_read).await?;
     let MinerOpen { spec, worker } =
         parse_miner_open(&mut open_frame).ok_or_else(|| anyhow!("expected OpenMiningChannel"))?;
     // Asked here as well as under the gate below: a gate is kept per worker
@@ -2427,6 +2465,7 @@ pub async fn handle_seller_miner_sv2(
         (None, Some(idle)) => (idle.clone(), Routing::Idle),
         (None, None) => {
             warn!(%peer, %worker, "rejected unregistered worker (register-only)");
+            let _ = to_miner.send(open_channel_error(spec.request_id(), "unknown-user")?);
             bail!("unregistered worker {worker} — register the rig first");
         }
     };
@@ -2672,7 +2711,7 @@ pub async fn handle_seller_miner_sv2(
                     mining::MESSAGE_TYPE_SUBMIT_SHARES_STANDARD
                         | mining::MESSAGE_TYPE_SUBMIT_SHARES_EXTENDED
                 );
-                let mut submit_order: Option<String> = None;
+                let mut submit_order: Option<(String, bool)> = None;
                 {
                     let mut i = session.inner.lock().await;
                     let Some(down_cid) = wire::read_channel_id(&mut frame) else {
@@ -2701,7 +2740,8 @@ pub async fn handle_seller_miner_sv2(
                             else {
                                 continue;
                             };
-                            let (verdict, seq, billed) = judge_submit(channel, mt, &mut frame);
+                            let (verdict, seq, billed, followed) =
+                                judge_submit(channel, mt, &mut frame);
                             if let Some(d) = verdict.measured() {
                                 let rental = crate::session::live_rental(
                                     &inner.routing,
@@ -2731,8 +2771,7 @@ pub async fn handle_seller_miner_sv2(
                             if !inner.upstream_alive {
                                 continue;
                             }
-                            let by_gate = channel.gate.is_tracking();
-                            if let Some(why) = must_leave(&inner.routing, billed, by_gate) {
+                            if let Some(why) = must_leave(&inner.routing, billed, followed) {
                                 warn!(%worker, upstream = %inner.active.target.url, billed, why, "leaving the rental pool");
                                 inner.upstream_alive = false;
                                 inner.active.reader.abort();
@@ -2751,7 +2790,9 @@ pub async fn handle_seller_miner_sv2(
                             });
                             wire::rewrite_sequence_number(&mut frame, sent);
                             inner.delivery.submitted(&inner.label);
-                            submit_order = inner.routing.order_id().map(str::to_string);
+                            let proven = verdict.measured().is_some();
+                            submit_order =
+                                inner.routing.order_id().map(|o| (o.to_string(), proven));
                         }
                         wire::rewrite_channel_id(&mut frame, up_cid);
                         let _ = i.active.to_up.send(frame);
@@ -2762,8 +2803,8 @@ pub async fn handle_seller_miner_sv2(
                         );
                     }
                 }
-                if let Some(order_id) = submit_order {
-                    session.orders.add_submitted(&order_id, 1);
+                if let Some((order_id, proven)) = submit_order {
+                    session.orders.add_submitted(&order_id, 1, proven);
                 }
             } else {
                 debug!(mt, "ignoring non-channel-scoped downstream message");

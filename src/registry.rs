@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
-use crate::control::{accept_ratio, accept_ratio_low, AnySession, SessionStatus};
+use crate::control::{accept_ratio, accept_ratio_low, AnySession, Protocol, SessionStatus};
 
 #[derive(Default)]
 pub struct Registry {
@@ -65,6 +65,18 @@ impl Registry {
             .get(worker)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// What the rig's miners speak: SV2 when any of them does, as those are the
+    /// ones with the fewer pools they can be taken to.
+    pub async fn protocol(&self, worker: &str) -> Option<Protocol> {
+        let sessions = self.inner.lock().await;
+        let mut spoken = sessions.get(worker)?.iter().map(AnySession::protocol);
+        let first = spoken.next()?;
+        Some(spoken.fold(first, |all, one| match one {
+            Protocol::Sv2 => one,
+            Protocol::Sv1 => all,
+        }))
     }
 
     /// Force every session of `worker` to reconnect; returns how many were
@@ -163,7 +175,7 @@ mod tests {
             submitted_shares: submitted,
             accept_ratio: accept_ratio(accepted, submitted),
             accept_ratio_low: accept_ratio_low(accepted, submitted),
-            protocol: "sv2",
+            protocol: Protocol::Sv2,
         }
     }
 

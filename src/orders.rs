@@ -182,17 +182,18 @@ struct PoolHealth {
     /// been too little.
     books: Underpaid,
     underpaying: Stretch,
-    /// The pool in use, and how many shares it has owed on average since.
+    /// The pool in use, and how many shares were owed since it took over, or
+    /// since the books last cleared if it was not granted a start of its own.
     pool: Option<UpstreamTarget>,
     due: f64,
-    /// Work proven lately, and over how long: the hashrate of all miners.
+    fresh_start_used: bool,
+    /// Work proven lately, the part of it at a difficulty out of reach, and over
+    /// how long: the hashrate of all miners.
     lately: f64,
+    lately_hard: f64,
     lately_ms: f64,
-    /// How much longer the difficulty was out of reach than not.
+    /// How much longer most of the work was out of reach than not.
     out_of_reach: i64,
-    /// How much longer the pool accepted shares without proof than there was
-    /// proof.
-    unproven: i64,
     last_share: Option<i64>,
     /// The order's accepted share count when its pools were last replaced; zero
     /// for an order still on the pools it was created with. Shares above it are
@@ -233,7 +234,7 @@ impl PoolHealth {
     /// A connection to the pool dropped. A rig's miners may have one each, and
     /// lose them all when the pool restarts once.
     fn dropped(&mut self, now: i64) {
-        if self.drops == 0 || now - self.last_drop >= ONE_DROP_MS {
+        if self.drops == 0 || !(0..ONE_DROP_MS).contains(&(now - self.last_drop)) {
             self.drops += 1;
             self.last_drop = now;
         }
@@ -249,37 +250,40 @@ impl PoolHealth {
             self.underpaying.goes_on(now);
         }
 
-        let gap = self.since_last_share(now);
-        self.unproven = (self.unproven - gap).max(0);
+        let gap = self.last_share.replace(now).map_or(0, |last| now - last);
+        let gap = gap.clamp(0, GAP_MS);
         let fade = (-(gap as f64) / HASHRATE_MS).exp();
         self.lately = self.lately * fade + work;
+        self.lately_hard *= fade;
         self.lately_ms = self.lately_ms * fade + gap as f64;
-        // Weighed over time and miners, so that neither an easy minute nor an
-        // easy channel now and then hides the hard ones.
         let share_ms = difficulty * self.lately_ms / self.lately;
         if share_ms > REACHABLE_MS {
+            self.lately_hard += work;
+        }
+        // Weighed by work, so that neither an easy minute now and then nor a
+        // small miner on an easy channel hides what the others get.
+        if 2.0 * self.lately_hard > self.lately {
             self.out_of_reach += gap;
         } else {
             self.out_of_reach = (self.out_of_reach - gap).max(0);
         }
     }
 
-    /// The time since the last call, at most [`GAP_MS`].
-    fn since_last_share(&mut self, now: i64) -> i64 {
-        let last = self.last_share.replace(now);
-        last.map_or(0, |last| now - last).clamp(0, GAP_MS)
-    }
-
-    /// The pool accepted a share the gate could not prove.
-    fn accepted_unproven(&mut self, now: i64) {
-        self.unproven += self.since_last_share(now);
-    }
-
-    /// The order's miners are on `pool` now.
+    /// The order's miners are on `pool` now. It need not answer for the pool
+    /// before at once: the debt found so far counts against it only when it has
+    /// owed a few shares itself. Once per debt, or two pools of the buyer's could
+    /// take turns for ever.
     fn moved_to(&mut self, pool: &UpstreamTarget) {
-        if self.pool.as_ref() != Some(pool) {
-            self.pool = Some(pool.clone());
+        if self.pool.as_ref() == Some(pool) {
+            return;
+        }
+        self.pool = Some(pool.clone());
+        if !std::mem::replace(&mut self.fresh_start_used, true) {
             self.due = 0.0;
+            self.underpaying = Stretch::default();
+            // What the pool before did not answer, this one cannot.
+            self.unanswered = 0;
+            self.sending = Stretch::default();
         }
     }
 
@@ -288,6 +292,7 @@ impl PoolHealth {
         self.books.paid(work);
         if !self.books.is_proven() {
             self.underpaying = Stretch::default();
+            self.fresh_start_used = false;
         }
     }
 
@@ -321,15 +326,12 @@ impl PoolHealth {
         // Shares may be waiting for a pool that acknowledges many at once. If
         // they wait for too long, that is the rule after this one.
         let waiting = (FIRST_ANSWERS as u64..ANSWER_WINDOW as u64).contains(&self.unanswered)
-            && self.sending.ms < BATCH_MS;
+            && self.sending.ms < BATCH_MS
+            && self.underpaying.ms < PATIENCE_MS + BATCH_MS;
         if self.underpaying.ms >= PATIENCE_MS && !waiting {
             return Some(format!(
                 "the pool pays for less than half of the work it gets{said}"
             ));
-        }
-        if self.unproven >= PATIENCE_MS {
-            let detail = "the pool's jobs hide from the proxy what work they get";
-            return Some(detail.to_string());
         }
         if self.out_of_reach >= PATIENCE_MS {
             let detail = "the pool's difficulty is out of reach: more than 12 hours for a share";
@@ -816,10 +818,13 @@ impl OrderStore {
                 // that pays clears it.
                 books: before.books,
                 underpaying: before.underpaying,
+                pool: before.pool,
+                due: before.due,
+                fresh_start_used: before.fresh_start_used,
                 lately: before.lately,
+                lately_hard: before.lately_hard,
                 lately_ms: before.lately_ms,
                 out_of_reach: before.out_of_reach,
-                unproven: before.unproven,
                 last_share: before.last_share,
                 ..PoolHealth::default()
             };
@@ -846,15 +851,20 @@ impl OrderStore {
     }
 
     /// Buffer shares sent to an order's pool (for the accept-ratio); written by
-    /// [`OrderStore::flush`]. Hot-path: in-memory only.
-    pub fn add_submitted(&self, id: &str, submitted: u64) {
+    /// [`OrderStore::flush`]. Hot-path: in-memory only. As with
+    /// [`OrderStore::note_rejected`], only `proven` ones make the pool owe an
+    /// answer.
+    pub fn add_submitted(&self, id: &str, submitted: u64, proven: bool) {
         {
             let mut p = self.pending.lock().unwrap();
             p.entry(id.to_string()).or_default().submitted += submitted;
         }
-        let mut h = self.health.lock().unwrap();
-        let e = h.entry(id.to_string()).or_default();
-        e.sent(submitted, now_ms());
+        if proven {
+            let mut h = self.health.lock().unwrap();
+            h.entry(id.to_string())
+                .or_default()
+                .sent(submitted, now_ms());
+        }
     }
 
     /// The rig proved `work` for the order by a share, sent to the pool or not,
@@ -871,20 +881,12 @@ impl OrderStore {
     /// Only a share the gate has `proven` says something about the pool. Anyone
     /// who knows the worker's name can send others, and get them rejected.
     pub fn note_rejected(&self, id: &str, reason: String, proven: bool) {
-        let mut h = self.health.lock().unwrap();
-        let e = h.entry(id.to_string()).or_default();
         if proven {
+            let mut h = self.health.lock().unwrap();
+            let e = h.entry(id.to_string()).or_default();
             e.last_reject = Some(reason);
             e.answered(1, true, now_ms());
         }
-    }
-
-    /// The pool accepted a share the gate could not prove. A pool could hide
-    /// that way what it gets, with jobs only the miner makes sense of.
-    pub fn note_unproven(&self, id: &str) {
-        let mut h = self.health.lock().unwrap();
-        let e = h.entry(id.to_string()).or_default();
-        e.accepted_unproven(now_ms());
     }
 
     /// Record that a share for this rental was validated at `at_ms`; see
@@ -1195,7 +1197,7 @@ mod tests {
             .create("wp".into(), target(), Some(target()), 0, 2.0, 50.0)
             .await
             .unwrap();
-        store.add_submitted(&o.id, 3);
+        store.add_submitted(&o.id, 3, true);
         store.add_work(&o.id, 7.0, 2);
         store.flush().await;
         let pool = UpstreamTarget {
@@ -1229,13 +1231,13 @@ mod tests {
     /// `shares` rejects from the order's pool.
     fn reject(store: &OrderStore, id: &str, shares: usize) {
         for _ in 0..shares {
-            store.add_submitted(id, 1);
+            store.add_submitted(id, 1, true);
             store.note_rejected(id, "Stale (21)".into(), true);
         }
     }
 
     fn accept(store: &OrderStore, id: &str, shares: u64) {
-        store.add_submitted(id, shares);
+        store.add_submitted(id, shares, true);
         store.add_work(id, shares as f64, shares);
     }
 
@@ -1308,7 +1310,7 @@ mod tests {
             .await
             .unwrap();
         store.add_work(&o.id, 7.0, 1);
-        store.add_submitted(&o.id, 2);
+        store.add_submitted(&o.id, 2, true);
         store.note_share(&o.id, 5);
 
         let rename = |from: &str, to: &str| format!("ALTER TABLE {from} RENAME TO {to}");
@@ -1697,28 +1699,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pool_that_accepts_what_cannot_be_proven_ends_the_rental() {
+    async fn two_pools_taking_turns_do_not_get_a_fresh_start_each() {
         let store = OrderStore::new(crate::db::test_pool().await);
         let t = now_ms();
-        // One pool accepts a share now and then and nothing is ever proven. On
-        // the other one share in ten cannot be proven.
-        let hides = order(&store, "w1").await;
-        let fine = order(&store, "w2").await;
-        for m in 0..200 {
-            let now = t + m * MINUTE;
-            if m % 20 == 0 {
-                mine(&store, &hides, (now, 1), 0, |h, now| {
-                    h.accepted_unproven(now)
-                });
-            }
-            prove(&store, &fine, (now, 1), 10);
-            mine(&store, &fine, (now + 6_000, 1), 0, |h, now| {
-                h.accepted_unproven(now)
+        let id = order(&store, "w1").await;
+        // Ten minutes a share, so neither owes three before the next turn.
+        for turn in 0..60 {
+            let pool = UpstreamTarget {
+                url: format!("pool{}:1", turn % 2),
+                ..target()
+            };
+            let from = t + turn * 25 * MINUTE;
+            mine(&store, &id, (from, 1), 0, |h, _| h.moved_to(&pool));
+            mine(&store, &id, (from, 25), 0, |h, now| {
+                h.proven(1_000.0, 10_000.0, now)
             });
         }
-        assert_eq!(ended_at(&store, t).await.len(), 1);
-        let status = store.get(&fine).await.unwrap().unwrap().status;
-        assert_eq!(status, OrderStatus::Active);
+        let ended = ended_at(&store, t).await;
+        assert!(ended.concat().contains("less than half"), "{ended:?}");
+    }
+
+    #[tokio::test]
+    async fn a_batch_lost_with_its_pool_does_not_end_the_rental() {
+        // The debt looks proven while the batch is open. Then the connection
+        // drops, and an honest fallback pays its first share.
+        let store = OrderStore::new(crate::db::test_pool().await);
+        let t = now_ms();
+        let id = order(&store, "w1").await;
+        mine(&store, &id, (t, 75), 1, |h, now| {
+            h.proven(1_000.0, 1_000.0, now)
+        });
+        assert!(ended_at(&store, t).await.is_empty());
+        let fallback = UpstreamTarget {
+            url: "fallback:1".into(),
+            ..target()
+        };
+        mine(&store, &id, (t + 75 * MINUTE, 60), 1, |h, now| {
+            h.moved_to(&fallback);
+            h.proven(1_000.0, 1_000.0, now);
+            h.answered(1, false, now);
+            h.paid(1_000.0);
+            let end = h.refuses_work(1);
+            assert!(end.is_none(), "{end:?}");
+        });
+    }
+
+    #[tokio::test]
+    async fn junk_neither_ends_a_rental_nor_shields_its_pool() {
+        let store = OrderStore::new(crate::db::test_pool().await);
+        let id = order(&store, "w1").await;
+        accept(&store, &id, 1);
+        for _ in 0..1_000 {
+            store.add_submitted(&id, 1, false);
+            store.note_rejected(&id, "job not found".into(), false);
+        }
+        let h = store.health.lock().unwrap().get(&id).cloned().unwrap();
+        assert_eq!((h.unanswered, h.answers.len()), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn an_accepted_share_now_and_then_does_not_pass_for_a_large_batch() {
+        // One share paid every three hours, with 60 more open right after it.
+        let store = OrderStore::new(crate::db::test_pool().await);
+        let t = now_ms();
+        let id = order(&store, "w1").await;
+        for turn in 0..8 {
+            let from = t + turn * 180 * MINUTE;
+            mine(&store, &id, (from, 1), 60, |h, now| {
+                h.answered(1, false, now);
+                h.paid(1_000.0);
+                h.sent(60, now);
+            });
+            mine(&store, &id, (from, 180), 0, |h, now| {
+                h.proven(1_000.0, 1_000.0, now)
+            });
+        }
+        let ended = ended_at(&store, t).await;
+        assert!(ended.concat().contains("less than half"), "{ended:?}");
     }
 
     #[tokio::test]
@@ -1788,6 +1845,18 @@ mod tests {
             }
             h.answered(1, false, now);
             h.paid(1_000.0);
+        });
+        assert_eq!(ended_at(&store, t).await.len(), 1);
+        // A small miner that is paid in full, at as many shares a minute as the
+        // large ones that are not paid at all.
+        let hides = order(&store, "w3").await;
+        mine(&store, &hides, (t, 60), 0, |h, now| {
+            for i in 0..10 {
+                let (work, difficulty) = if i % 2 == 0 { (5.0, 5.0) } else { (1e3, 1e15) };
+                h.proven(work, difficulty, now + i * 6_000);
+            }
+            h.answered(5, false, now);
+            h.paid(25.0);
         });
         assert_eq!(ended_at(&store, t).await.len(), 1);
     }
@@ -1893,7 +1962,7 @@ mod tests {
             .unwrap();
         store.add_work(&o.id, 2.5, 2);
         store.add_work(&o.id, 1.5, 1);
-        store.add_submitted(&o.id, 4);
+        store.add_submitted(&o.id, 4, true);
         store.flush().await;
         let got = store.get(&o.id).await.unwrap().unwrap();
         assert!((got.delivered_work - 4.0).abs() < 1e-9);
@@ -1932,7 +2001,7 @@ mod tests {
             .await
             .unwrap();
         store.add_work(&o.id, 3.0, 2);
-        store.add_submitted(&o.id, 5);
+        store.add_submitted(&o.id, 5, true);
         // Buffered — not yet in the DB.
         let before = store.get(&o.id).await.unwrap().unwrap();
         assert_eq!(before.delivered_work, 0.0);

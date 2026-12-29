@@ -2749,10 +2749,13 @@ async fn mixed_standard_and_extended_members_share_one_rig() {
 /// subscribe (extranonce1 `deadbeefcafebabe`, en2=8) + a set_difficulty and a
 /// `mining.notify`, then accepts every `mining.submit`. Reports each submit.
 async fn mock_sv1_pool_translate(listener: TcpListener, submits: mpsc::UnboundedSender<()>) {
+    let (c1, c2) = legacy_cb_reserving(16);
+    let (c1, c2) = (hex_string(&c1), hex_string(&c2));
     loop {
         let Ok((sock, _)) = listener.accept().await else {
             return;
         };
+        let (c1, c2) = (c1.clone(), c2.clone());
         let submits = submits.clone();
         tokio::spawn(async move {
             let (r, mut w) = sock.into_split();
@@ -2772,7 +2775,7 @@ async fn mock_sv1_pool_translate(listener: TcpListener, submits: mpsc::Unbounded
                         let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
                         let sd = json!({"id": Value::Null, "method": "mining.set_difficulty", "params": [1024.0]});
                         let _ = w.write_all(format!("{sd}\n").as_bytes()).await;
-                        let notify = json!({"id": Value::Null, "method": "mining.notify", "params": ["j1", "0000000000000000000000000000000000000000000000000000000000000000", "01000000", "00000000", [], "20000000", "17072cf6", "65000000", true]});
+                        let notify = json!({"id": Value::Null, "method": "mining.notify", "params": ["j1", "0000000000000000000000000000000000000000000000000000000000000000", c1, c2, [], "20000000", "17072cf6", "65000000", true]});
                         let _ = w.write_all(format!("{notify}\n").as_bytes()).await;
                     }
                     "mining.authorize" => {
@@ -5257,22 +5260,26 @@ async fn spawn_mock_pool(prefix: u8) -> UpstreamTarget {
 }
 
 /// Accept one connection as an SV2 pool, up to and including the setup. One
-/// that does not speak Noise (an SV1 attempt) is closed.
+/// that does not speak SV2 (an SV1 attempt) is closed.
 async fn accept_sv2_setup(listener: &TcpListener) -> (Read, Write) {
     let keys = NoiseKeys::generate();
-    let stream = loop {
+    'next: loop {
         let (sock, _) = listener.accept().await.unwrap();
         let noise = accept_noise_connection(sock, keys.public(), keys.secret(), CERT_VALIDITY);
-        if let Ok(stream) = noise.await {
-            break stream;
+        let Ok(stream) = noise.await else {
+            continue;
+        };
+        let (mut read, mut write) = stream.into_split();
+        loop {
+            match read_one(&mut read).await {
+                Ok(f) if wire::msg_type(&f) == common::MESSAGE_TYPE_SETUP_CONNECTION => break,
+                Ok(_) => {}
+                Err(_) => continue 'next,
+            }
         }
-    };
-    let (mut read, mut write) = stream.into_split();
-    while wire::msg_type(&read_one(&mut read).await.unwrap())
-        != common::MESSAGE_TYPE_SETUP_CONNECTION
-    {}
-    write.write_frame(setup_success(0)).await.unwrap();
-    (read, write)
+        write.write_frame(setup_success(0)).await.unwrap();
+        return (read, write);
+    }
 }
 
 /// Answer the next channel open on a mock pool connection with channel `cid`.
@@ -6113,11 +6120,17 @@ async fn rejected_junk_does_not_end_a_rental() {
 }
 
 #[tokio::test]
-async fn an_sv2_connection_that_opens_no_channel_is_closed() {
-    let addr = spawn_sv2_proxy(sv2_ctx().await).await;
-    let mut miner = MockMiner::connect(addr).await.unwrap();
-    miner.setup().await.unwrap();
-    await_closed(&mut miner).await;
+async fn an_sv2_connection_must_be_set_up_soon_but_may_wait_for_its_miners() {
+    let ctx = sv2_ctx().await;
+    register_rig(&ctx.sellers, RIG, spawn_mock_pool(0xAA).await).await;
+    let addr = spawn_sv2_proxy(ctx).await;
+    let mut silent = MockMiner::connect(addr).await.unwrap();
+    let mut translator = MockMiner::connect(addr).await.unwrap();
+    translator.setup().await.unwrap();
+    let early = tokio::time::timeout(MINER_LOGIN_TIMEOUT / 2, read_one(&mut silent.read)).await;
+    assert!(early.is_err(), "it still has time");
+    await_closed(&mut silent).await;
+    translator.open(RIG, 1).await.unwrap();
 }
 
 #[tokio::test]
@@ -6150,4 +6163,65 @@ async fn a_new_block_without_clean_jobs_reaches_an_sv2_miner() {
         prev_hashes.extend(parse_set_new_prev_hash(&mut f).map(|p| p.prev_hash));
     }
     assert_ne!(prev_hashes[0], prev_hashes[1]);
+}
+
+#[tokio::test]
+async fn an_sv2_miner_is_not_taken_to_sv1_on_a_pool_with_a_key() {
+    use crate::probe::tests::{sv1_pool, Sv1Pool};
+    // Whoever answers here cannot show the key, only speak SV1.
+    let ctx = sv2_ctx().await;
+    let pool = UpstreamTarget {
+        authority_pubkey: Some(NoiseKeys::generate().public_b58()),
+        ..sv1_pool(Sv1Pool::Raises).await
+    };
+    let fallback = spawn_mock_pool(0xFB).await;
+    ctx.orders
+        .create(RIG.into(), pool, Some(fallback), 0, 1.0, 0.0)
+        .await
+        .unwrap();
+    let addr = spawn_sv2_proxy(ctx).await;
+    assert_eq!(first_channel_within(addr, 10).await, vec![0xFB; 8]);
+}
+
+#[test]
+fn version_bits_the_sv1_pool_does_not_allow_are_not_sent_to_it() {
+    let rolled = |version_rolling, version| {
+        let up = Sv1UpState {
+            version_rolling,
+            ..Default::default()
+        };
+        up.rolled(version, 0x2000_0000).ok()
+    };
+    let all = translate::VERSION_ROLLING_MASK;
+    let (granted, narrow) = (
+        VersionRolling::Granted(all),
+        VersionRolling::Granted(0x00c0_0000),
+    );
+    assert_eq!(rolled(granted, 0x2000_2000), Some(Some(all)));
+    // SV2 lets a miner roll more bits than SV1's mask has.
+    assert_eq!(rolled(granted, 0x2000_0020), None);
+    assert_eq!(rolled(narrow, 0x2040_0000), Some(Some(0x00c0_0000)));
+    assert_eq!(rolled(narrow, 0x2000_2000), None);
+    assert_eq!(rolled(VersionRolling::Silent, 0x2000_0000), Some(None));
+    assert_eq!(rolled(VersionRolling::Silent, 0x2000_2000), Some(Some(all)));
+    assert_eq!(rolled(VersionRolling::Refused, 0x2000_0000), Some(None));
+    assert_eq!(rolled(VersionRolling::Refused, 0x2000_2000), None);
+}
+
+#[tokio::test]
+async fn a_standard_miner_is_not_taken_to_an_sv1_pool_that_forbids_version_rolling() {
+    use crate::probe::tests::{sv1_pool, Rolling, Sv1Pool};
+    for (rolling, served) in [
+        (Rolling::Ignores, true),
+        (Rolling::Grants("00c00000"), false),
+        (Rolling::Refuses, false),
+    ] {
+        let ctx = sv2_ctx().await;
+        register_rig(&ctx.sellers, RIG, sv1_pool(Sv1Pool::Rolls(rolling)).await).await;
+        let addr = spawn_sv2_proxy(ctx).await;
+        let mut miner = MockMiner::connect(addr).await.unwrap();
+        miner.setup().await.unwrap();
+        let open = tokio::time::timeout(Duration::from_secs(5), miner.open_standard(RIG, 1));
+        assert_eq!(matches!(open.await, Ok(Ok(_))), served, "{rolling:?}");
+    }
 }

@@ -686,3 +686,42 @@ fn a_pool_target_of_zero_is_a_difficulty_out_of_reach_and_not_none() {
     g.on_prev_hash(prev_hash(2));
     assert!(g.billed(2) > 1e60, "{}", g.billed(2));
 }
+
+#[test]
+fn a_job_the_gate_cannot_track_is_known_as_such() {
+    // A job dated before the block's first: valid work to a miner, and refused
+    // by the client channel when it is by much.
+    let mut g = gate();
+    let dated = |id, before| NewExtendedMiningJobOwned {
+        ntime_start: Sv2OptionOwned::new(Some(NTIME - before)),
+        ..job(id)
+    };
+    g.on_extended_job(dated(3, 600));
+    let n = nonce_where(|h| le_leq(h, &up()));
+    let verdict = g.check_extended(&share(3, n));
+    assert!(g.follows(3) && verdict.measured().is_some(), "{verdict:?}");
+    g.on_extended_job(dated(2, 601));
+    assert!(g.follows(1));
+    assert!(!g.follows(2));
+    assert!(g.follows(99), "not a job of the pool's");
+    // A pool may use the id again for a job in order.
+    g.on_extended_job(job(2));
+    g.on_prev_hash(prev_hash(2));
+    assert!(g.follows(2));
+}
+
+#[test]
+fn a_share_is_rebuilt_with_the_mask_its_job_was_sent_under() {
+    let mut g = Sv1Gate::new(&PREFIX, ROLLED.len() as u16, Some(up()));
+    g.gate.force_downstream(Target::from_le_bytes(down()));
+    g.set_version_mask(0);
+    let line = notify_line();
+    let job_id = translate::notify_from_line(&line).unwrap().job_id;
+    g.line_to_miner(line);
+    // The next job may be rolled again; a share on this one may still come.
+    g.set_version_mask(translate::VERSION_ROLLING_MASK);
+    let mut share = submit_line(&job_id, nonce_where(|h| le_leq(h, &up())));
+    share.version_bits = Some(HexU32Be(0x0000_2000));
+    let verdict = g.check(&share);
+    assert!(verdict.measured().is_some(), "{verdict:?}");
+}

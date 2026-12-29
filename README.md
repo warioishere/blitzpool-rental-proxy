@@ -75,13 +75,14 @@ cache; set `SQLX_OFFLINE=true` to build without a database.
 ## Configuration
 
 Read from the environment at boot. A setting that cannot be used stops the
-start with an error.
+start with an error. The process also ends with an error when one of its tasks
+does, so run it under something that restarts it.
 
 | Variable | Default | |
 |---|---|---|
 | `RENTAL_PROXY_LISTEN` | `0.0.0.0:3333` | port for the miners, SV1 and SV2 |
 | `RENTAL_PROXY_POOL_URL` | unset | `host:port` of the pool SV1 miners handshake with before their worker is known; unset = no SV1 miners |
-| `RENTAL_PROXY_POOL_USER`, `_PASS`, `_AUTHORITY` | | account, password and SV2 authority key at that pool |
+| `RENTAL_PROXY_POOL_USER`, `_PASS`, `_AUTHORITY` | | account, password (default `x`) and SV2 authority key at that pool |
 | `RENTAL_PROXY_SV2_SECRET_FILE` | unset | file with the proxy's SV2 key, created on the first start; unset = a new key on every start |
 | `RENTAL_PROXY_SV2_SECRET` | unset | the key itself, instead of a file |
 | `RENTAL_PROXY_DB` | `sqlite://rental-proxy.db` | state database |

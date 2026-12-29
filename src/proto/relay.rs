@@ -36,10 +36,10 @@ use tracing::{debug, info, warn};
 use super::lines::{Lines, MINER_LINE};
 use super::sv1::{self, PoolConn, RpcMessage};
 use super::{ProxyContext, MINER_LOGIN_TIMEOUT};
-use crate::control::{AnySession, SessionStatus};
+use crate::control::{AnySession, Protocol, SessionStatus};
 use crate::session::{
     await_answer, must_leave, take_acked, take_one, Acked, Delivery, Routing, Unanswered,
-    UpstreamTarget, Worth, HANGS_UP, SHORT_LIVED,
+    UpstreamTarget, Worth, FIRST_REQUEST_ID, HANGS_UP, SHORT_LIVED,
 };
 use crate::share_gate::{Sv1Gate, Verdict};
 
@@ -138,9 +138,6 @@ struct Request {
     share: Option<Worth>,
 }
 
-/// The first id for a miner's request, above those of the proxy's own handshake.
-const FIRST_REQUEST_ID: u32 = 10;
-
 struct Inner {
     active: ActiveUpstream,
     generation_counter: u64,
@@ -152,8 +149,10 @@ struct Inner {
     delivery: Delivery,
     routing: Routing,
     default_target: UpstreamTarget,
-    /// Miner's `mining.configure` (remembered to replay to each upstream).
-    configure: Option<RpcMessage>,
+    /// The version bits the active upstream lets the miner roll, and those the
+    /// miner was last told; `None` when it never sent a `mining.configure`.
+    version_mask: u32,
+    version_told: Option<u32>,
     extranonce_capable: bool,
     label: String,
     /// Upstream handshake notifications (set_difficulty/notify) captured before
@@ -188,6 +187,28 @@ impl Inner {
     /// miner's authorize routes the session.
     fn rental(&self) -> Option<&str> {
         self.routing.order_id().or(self.handshake_order.as_deref())
+    }
+
+    /// Answer the miner's `mining.configure` with what the active upstream lets
+    /// it roll.
+    fn answer_configure(&mut self, msg: &RpcMessage, to_miner: &Tx) {
+        let reply = RpcMessage::configured(msg.id.clone(), self.version_mask);
+        let _ = to_miner.send(reply.to_line());
+        self.version_told = Some(self.version_mask);
+    }
+
+    /// The upstream lets the miner roll the bits of `mask` from here on. Returns
+    /// the line that tells the miner, when it was told otherwise before.
+    fn set_version_mask(&mut self, mask: u32) -> Option<String> {
+        self.version_mask = mask;
+        if let Some(gate) = &mut self.gate {
+            gate.set_version_mask(mask);
+        }
+        if self.version_told? == mask {
+            return None;
+        }
+        self.version_told = Some(mask);
+        Some(RpcMessage::set_version_mask(mask).to_line())
     }
 
     /// Number the miner's request `msg` for the upstream, and wait for its
@@ -379,28 +400,19 @@ impl Session {
         // strictly one after another (the last to acquire wins). Released on return.
         let _switch = self.switch.lock().await;
         // Snapshot what the handshake needs without holding the lock across IO.
-        let (configure, capable, generation, label) = {
+        let (capable, generation, label) = {
             let mut i = self.inner.lock().await;
             i.generation_counter += 1;
-            (
-                i.configure.clone(),
-                i.extranonce_capable,
-                i.generation_counter,
-                i.label.clone(),
-            )
+            (i.extranonce_capable, i.generation_counter, i.label.clone())
         };
         let user_identity = upstream_worker(&target.user, &label);
 
         // Connect + handshake the new upstream BEFORE tearing down the old, so a
         // failed switch leaves the miner mining on the current upstream. Detection
         // picks passthrough (SV1) vs translation (SV2 buyer pool) automatically.
-        let raw = connect_raw(
-            &target,
-            configure.as_ref(),
-            UpstreamLogin::Worker(&user_identity),
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("switch: connect {}: {e}", target.url))?;
+        let raw = connect_raw(&target, UpstreamLogin::Worker(&user_identity))
+            .await
+            .map_err(|e| anyhow::anyhow!("switch: connect {}: {e}", target.url))?;
 
         // Swap atomically (the reader is spawned inside the lock so the new
         // generation is visible before it can forward — no first-job drop),
@@ -438,6 +450,12 @@ impl Session {
             }
             return false;
         }
+        if let Some(mask) = msg.version_mask() {
+            if let Some(line) = i.set_version_mask(mask) {
+                i.emit(&self.to_miner, line);
+            }
+            return true;
+        }
         // An answer goes back under the miner's own id. A share's is billed when
         // accepted, else its reason is kept for the rental's pool health.
         if msg.method.is_none() {
@@ -473,7 +491,7 @@ impl Session {
     /// active upstream. Authorize is owned by the main handshake loop (which
     /// registers the session and answers it locally) and is never handled here.
     async fn on_miner_msg(self: &Arc<Self>, mut msg: RpcMessage) {
-        let mut submit_order: Option<String> = None;
+        let mut submit_order: Option<(String, bool)> = None;
         {
             let mut guard = self.inner.lock().await;
             let i = &mut *guard;
@@ -481,10 +499,14 @@ impl Session {
             // of its own to go by, that is the current difficulty.
             let mut billed = 1.0;
             let mut proven = true;
+            // No gate yet means no pool yet.
+            let mut followed = true;
             if msg.method.as_deref() == Some("mining.submit") {
                 let submit = parse_submit(&msg);
                 if let Some(g) = &i.gate {
-                    billed = g.billed(submit.as_ref().map_or("", |s| s.job_id.as_str()));
+                    let job_id = submit.as_ref().map_or("", |s| s.job_id.as_str());
+                    billed = g.billed(job_id);
+                    followed = g.follows(job_id);
                 }
                 let verdict = match (i.gate.as_mut(), submit) {
                     (Some(g), Some(submit)) => g.check(&submit),
@@ -508,9 +530,7 @@ impl Session {
                     return;
                 }
             }
-            // No gate yet means no pool yet.
-            let by_gate = i.gate.as_ref().is_none_or(Sv1Gate::is_tracking);
-            let leave = must_leave(&i.routing, billed, by_gate);
+            let leave = must_leave(&i.routing, billed, followed);
             match msg.method.as_deref() {
                 Some("mining.authorize") => {
                     // The proxy authorizes upstream itself (with the pool/buyer
@@ -536,7 +556,7 @@ impl Session {
                 Some("mining.submit") => {
                     i.send_request(&mut msg, Some(Worth { billed, proven }));
                     i.delivery.submitted(&i.label);
-                    submit_order = i.routing.order_id().map(str::to_string);
+                    submit_order = i.routing.order_id().map(|o| (o.to_string(), proven));
                     let up_worker = upstream_worker(&i.active.target.user, &i.label);
                     if let Some(arr) = msg.params.as_mut().and_then(|p| p.as_array_mut()) {
                         if let Some(first) = arr.first_mut() {
@@ -566,7 +586,8 @@ impl Session {
                     i.extranonce_capable = true;
                 }
                 Some("mining.configure") => {
-                    i.configure = Some(msg.clone());
+                    i.answer_configure(&msg, &self.to_miner);
+                    return;
                 }
                 _ => {}
             }
@@ -576,8 +597,8 @@ impl Session {
             }
             let _ = i.active.to_up.send(msg.to_line());
         }
-        if let Some(order_id) = submit_order {
-            self.orders.add_submitted(&order_id, 1);
+        if let Some((order_id, proven)) = submit_order {
+            self.orders.add_submitted(&order_id, 1, proven);
         }
     }
 
@@ -593,7 +614,7 @@ impl Session {
     pub async fn status(&self) -> SessionStatus {
         let i = self.inner.lock().await;
         i.delivery
-            .status(&i.label, &i.routing, &i.active.target.url, "sv1")
+            .status(&i.label, &i.routing, &i.active.target.url, Protocol::Sv1)
     }
 }
 
@@ -660,7 +681,6 @@ enum UpstreamLogin<'a> {
 /// "Worker mismatch".
 async fn connect_raw(
     target: &UpstreamTarget,
-    configure: Option<&RpcMessage>,
     login: UpstreamLogin<'_>,
 ) -> anyhow::Result<RawUpstream> {
     let (sv1_authorize_as, sv2_identity) = match login {
@@ -672,7 +692,7 @@ async fn connect_raw(
     let tcp = crate::proto::connect_tcp(&target.url).await?;
     // Native first: try SV1 (reusing its socket on success); if the pool doesn't
     // answer as SV1, it's an SV2 buyer pool → open an Extended channel + translate.
-    match sv1::handshake_over(tcp, target, sv1_authorize_as, configure).await {
+    match sv1::handshake_over(tcp, target, sv1_authorize_as).await {
         Ok(conn) => Ok(RawUpstream::Sv1(conn)),
         Err(e) if e.is::<sv1::NotSv1>() => {
             debug!(url = %target.url, error = %e, "upstream not SV1; trying SV2 translation");
@@ -739,7 +759,7 @@ impl Session {
         let mut i = self.inner.lock().await;
         i.active.reader.abort();
         i.active.writer.abort();
-        let (to_up, reader, writer, en1, en2, prelude) = match raw {
+        let (to_up, reader, writer, en1, en2, prelude, version_mask) = match raw {
             RawUpstream::Sv1(conn) => {
                 let (to_up, rx) = mpsc::unbounded_channel::<String>();
                 let writer = spawn_writer(conn.write, rx);
@@ -751,6 +771,7 @@ impl Session {
                     conn.extranonce1,
                     conn.extranonce2_size,
                     conn.prelude,
+                    conn.version_rolling.mask(),
                 )
             }
             RawUpstream::Sv2(b) => {
@@ -777,6 +798,8 @@ impl Session {
                     extranonce1,
                     extranonce2_size,
                     vec![translate::set_difficulty_to_line(initial_diff)],
+                    // Until a job says otherwise.
+                    translate::VERSION_ROLLING_MASK,
                 )
             }
         };
@@ -801,10 +824,11 @@ impl Session {
             Some(old) => old.renewed(fresh),
             None => fresh,
         };
-        let prelude: Vec<String> = prelude
-            .into_iter()
-            .filter_map(|l| gate.line_to_miner(l))
-            .collect();
+        let named = |l: &String| RpcMessage::parse(l).ok().and_then(|m| m.version_mask());
+        let version_mask = prelude.iter().rev().find_map(named).unwrap_or(version_mask);
+        gate.set_version_mask(version_mask);
+        let prelude = prelude.into_iter().filter(|l| named(l).is_none());
+        let prelude: Vec<String> = prelude.filter_map(|l| gate.line_to_miner(l)).collect();
         i.gate = Some(gate);
         i.upstream_alive = true;
         i.installed = Instant::now();
@@ -824,7 +848,9 @@ impl Session {
         // In-flight submits were sent to the old upstream; their responses won't
         // arrive with the new generation, so drop the orphaned credit entries.
         i.pending.clear();
-        i.pending_prelude = prelude;
+        // The mask goes before the jobs it is for.
+        i.pending_prelude = i.set_version_mask(version_mask).into_iter().collect();
+        i.pending_prelude.extend(prelude);
         // A miner already past its subscribe is re-pointed here, in the same
         // hold of the lock that installed the reader: the new extranonce, then
         // the new upstream's initial set_difficulty/notify (else it keeps the
@@ -851,8 +877,9 @@ impl Session {
 #[derive(Default)]
 struct Sv2UpState {
     channel_id: u32,
-    latest_version: u32,
-    job_versions: std::collections::HashMap<u32, u32>,
+    latest_version: (u32, u32),
+    /// Each job's block version and the bits of it the miner may roll.
+    job_versions: std::collections::HashMap<u32, (u32, u32)>,
 }
 
 /// Translate the miner's SV1 `mining.submit` lines into `SubmitSharesExtended`
@@ -880,7 +907,7 @@ fn spawn_sv2_translate_writer(
                 session.translate_rejected(generation, seq, None).await;
                 continue;
             };
-            let (channel_id, job_version) = {
+            let (channel_id, (job_version, mask)) = {
                 let s = state.lock().await;
                 let job_version = submit
                     .job_id
@@ -890,10 +917,7 @@ fn spawn_sv2_translate_writer(
                     .unwrap_or(s.latest_version);
                 (s.channel_id, job_version)
             };
-            let mask = submit
-                .version_bits
-                .as_ref()
-                .map(|_| HexU32Be(translate::VERSION_ROLLING_MASK));
+            let mask = submit.version_bits.as_ref().map(|_| HexU32Be(mask));
             let sv2_submit = match stratum_core::stratum_translation::sv1_to_sv2::build_sv2_submit_shares_extended_from_sv1_submit(
                 &submit, channel_id, seq, job_version, mask,
             ) {
@@ -939,8 +963,9 @@ fn spawn_sv2_translate_reader(
                         if s.job_versions.len() >= 64 {
                             s.job_versions.clear();
                         }
-                        s.job_versions.insert(j.job_id, j.version);
-                        s.latest_version = j.version;
+                        s.latest_version = (j.version, rollable(&j));
+                        let version = s.latest_version;
+                        s.job_versions.insert(j.job_id, version);
                     }
                     if j.ntime_start.clone().into_inner().is_none() {
                         // Future job — wait for SetNewPrevHash to activate it.
@@ -986,6 +1011,14 @@ fn spawn_sv2_translate_reader(
     })
 }
 
+/// The version bits an SV1 miner may roll in `job`.
+fn rollable(job: &mining::NewExtendedMiningJobOwned) -> u32 {
+    match job.version_rolling_allowed {
+        true => translate::VERSION_ROLLING_MASK,
+        false => 0,
+    }
+}
+
 /// Build + emit a `mining.notify` for the miner from an SV2 job + prev-hash.
 async fn emit_translate_notify(
     session: &Arc<Session>,
@@ -994,6 +1027,7 @@ async fn emit_translate_notify(
     job: mining::NewExtendedMiningJobOwned,
     clean: bool,
 ) {
+    session.set_version_mask(generation, rollable(&job)).await;
     match translate::sv2_job_to_sv1_notify(prev, job, clean) {
         Ok(notify) => {
             session
@@ -1005,6 +1039,17 @@ async fn emit_translate_notify(
 }
 
 impl Session {
+    /// See [`Inner::set_version_mask`]. Generation-guarded.
+    async fn set_version_mask(&self, generation: u64, mask: u32) {
+        let mut i = self.inner.lock().await;
+        if generation != i.active.generation {
+            return;
+        }
+        if let Some(line) = i.set_version_mask(mask) {
+            i.emit(&self.to_miner, line);
+        }
+    }
+
     /// Send a line to the miner, or stash it as prelude if the miner hasn't
     /// subscribed yet (so a job never precedes the subscribe reply). No-op if the
     /// generation is stale (a swap happened).
@@ -1207,7 +1252,7 @@ pub async fn handle_seller_miner(
             Some(worker) => UpstreamLogin::Worker(worker),
             None => UpstreamLogin::Bootstrap,
         };
-        connect_raw(&target, None, login)
+        connect_raw(&target, login)
             .await
             .map_err(|e| anyhow::anyhow!("connect upstream {}: {e}", target.url))
     };
@@ -1268,7 +1313,8 @@ pub async fn handle_seller_miner(
             delivery: Delivery::new(),
             routing: Routing::Idle,
             default_target: handshake_target.clone(),
-            configure: None,
+            version_mask: translate::VERSION_ROLLING_MASK,
+            version_told: None,
             extranonce_capable: false,
             label: peer.clone(),
             pending_prelude: Vec::new(),
@@ -1328,13 +1374,13 @@ pub async fn handle_seller_miner(
                     info!(%peer, "forcing miner reconnect for pool change");
                     break;
                 }
+                _ = tokio::time::sleep_until(login_by), if authorized.is_none() => {
+                    anyhow::bail!("no login in time");
+                }
                 line = lines.next_line() => match line? {
                     Some(l) => l,
                     None => break,
                 },
-                _ = tokio::time::sleep_until(login_by), if authorized.is_none() => {
-                    anyhow::bail!("no login in time");
-                }
             };
             if line.trim().is_empty() {
                 continue;
@@ -1345,17 +1391,11 @@ pub async fn handle_seller_miner(
             };
             match msg.method.as_deref() {
                 Some("mining.configure") => {
-                    // Synthesize an accept (standard BIP320 mask); remember it
-                    // to replay to upstreams.
-                    session.inner.lock().await.configure = Some(msg.clone());
-                    let reply = RpcMessage::response(
-                        msg.id.clone(),
-                        json!({
-                            "version-rolling": true,
-                            "version-rolling.mask": sv1::version_rolling_mask_hex()
-                        }),
-                    );
-                    let _ = to_miner.send(reply.to_line());
+                    session
+                        .inner
+                        .lock()
+                        .await
+                        .answer_configure(&msg, &to_miner);
                 }
                 Some("mining.subscribe") => {
                     // Answer with the active upstream's extranonce (set by the
@@ -1656,9 +1696,7 @@ mod tests {
         target: &UpstreamTarget,
         died_tx: mpsc::UnboundedSender<u64>,
     ) -> Arc<Session> {
-        let conn = sv1::connect_pool(target, Some(&target.user), None)
-            .await
-            .unwrap();
+        let conn = sv1::connect_pool(target, Some(&target.user)).await.unwrap();
         let (to_miner, _to_miner_rx) = mpsc::unbounded_channel::<String>();
         let (to_up, up_rx) = mpsc::unbounded_channel::<String>();
         let session = Arc::new(Session {
@@ -1681,7 +1719,8 @@ mod tests {
                 delivery: Delivery::new(),
                 routing: Routing::Idle,
                 default_target: target.clone(),
-                configure: None,
+                version_mask: translate::VERSION_ROLLING_MASK,
+                version_told: None,
                 extranonce_capable: true,
                 label: "bc1qSELLER.rig1".into(),
                 pending_prelude: Vec::new(),
@@ -1853,7 +1892,7 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod sv2_translate_tests {
     use super::*;
-    use crate::probe::tests::{mock_sv1_pool, Sv1Pool};
+    use crate::probe::tests::{mock_sv1_pool, Rolling, Sv1Pool};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -2466,7 +2505,7 @@ pub(crate) mod sv2_translate_tests {
                     let _ = sock.write_all(format!("{reply}\n").as_bytes()).await;
                 }
             });
-            let res = connect_raw(&target, None, UpstreamLogin::Worker("w")).await;
+            let res = connect_raw(&target, UpstreamLogin::Worker("w")).await;
             assert!(res.is_err());
             assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
@@ -2575,7 +2614,73 @@ pub(crate) mod sv2_translate_tests {
         miner
             .send(r#"{"id":2,"method":"mining.subscribe","params":["miner/1"]}"#)
             .await;
+        let _ = miner.read_response(2).await;
+        let early = tokio::time::timeout(MINER_LOGIN_TIMEOUT / 2, miner.lines.next_line()).await;
+        assert!(early.is_err(), "it still has time");
         await_sv1_closed(&mut miner).await;
+    }
+
+    /// The version bits a miner is told to roll: in the answer to its
+    /// `mining.configure`, and after it moved from the handshake pool, which
+    /// grants all of them, to `pool`.
+    async fn version_masks_told(pool: Sv1Pool) -> (String, Option<String>) {
+        use crate::probe::tests::sv1_pool;
+        let worker = "bc1qSELLER.rig1";
+        let (ctx, _) = sv1_proxy_state(&sv1_pool(Sv1Pool::Silent).await).await;
+        let rig = crate::store::Rig {
+            default_pool: sv1_pool(pool).await,
+            ..Default::default()
+        };
+        ctx.sellers.set(worker.into(), rig).await.unwrap();
+        let proxy_addr = spawn_sv1_proxy(ctx).await;
+        // An address of its own, for the reconnect hints.
+        let from = "127.0.0.53".parse().unwrap();
+        let mut miner = MockSv1Miner::connect_from(proxy_addr, from).await;
+        miner
+            .send(r#"{"id":1,"method":"mining.configure","params":[["version-rolling"],{"version-rolling.mask":"1fffe000"}]}"#)
+            .await;
+        let first = miner.read_response(1).await["version-rolling.mask"].clone();
+        login_sv1(&mut miner, worker, true).await;
+        miner.read_method("mining.set_extranonce").await;
+        let moved = miner.read_method("mining.set_version_mask");
+        let moved = tokio::time::timeout(Duration::from_secs(1), moved).await;
+        let text = |v: &Value| v.as_str().unwrap().to_string();
+        (text(&first), moved.ok().map(|mask| text(&mask[0])))
+    }
+
+    #[tokio::test]
+    async fn a_miner_rolls_the_version_bits_its_pool_grants() {
+        let all = "1fffe000".to_string();
+        for (rolling, moved) in [
+            (Rolling::Grants("1fffe000"), None),
+            (Rolling::Grants("00c00000"), Some("00c00000")),
+            (Rolling::Refuses, Some("00000000")),
+            // A pool that ignores the question is no reason to stop a miner
+            // that would have rolled them there without the proxy.
+            (Rolling::Ignores, None),
+        ] {
+            let told = version_masks_told(Sv1Pool::Rolls(rolling)).await;
+            assert_eq!(told, (all.clone(), moved.map(String::from)), "{rolling:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pool_can_change_the_version_bits_later() {
+        // Bits the proxy never lets a miner roll are left out, and a mask the
+        // miner has already is not repeated.
+        for (line, moved) in [
+            (
+                r#"{"id":null,"method":"mining.set_version_mask","params":["00c00000"]}"#,
+                Some("00c00000"),
+            ),
+            (
+                r#"{"id":null,"method":"mining.set_version_mask","params":["ffffffff"]}"#,
+                None,
+            ),
+        ] {
+            let (_, told) = version_masks_told(Sv1Pool::Says(line)).await;
+            assert_eq!(told.as_deref(), moved, "{line}");
+        }
     }
 
     #[tokio::test]
@@ -2614,9 +2719,14 @@ pub(crate) mod sv2_translate_tests {
             let (sock, _) = listener.accept().await.unwrap();
             let (r, mut w) = sock.into_split();
             let mut lines = TokioBufReader::new(r).lines();
-            for result in [json!([[], "deadbeef", 4]), json!(true)] {
+            for _ in 0..3 {
                 let line = lines.next_line().await.unwrap().unwrap();
-                let id = RpcMessage::parse(&line).unwrap().id;
+                let msg = RpcMessage::parse(&line).unwrap();
+                let result = match msg.method.as_deref() {
+                    Some("mining.subscribe") => json!([[], "deadbeef", 4]),
+                    _ => json!(true),
+                };
+                let id = msg.id;
                 let reply = RpcMessage::response(id, result).to_line();
                 w.write_all(reply.as_bytes()).await.unwrap();
             }
