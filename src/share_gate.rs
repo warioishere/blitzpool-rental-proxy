@@ -42,8 +42,10 @@
 //! vardiff. The target comparisons are the proxy's: the client channel is held
 //! at the maximum target so it reports the hash of every well-formed share.
 
-use std::collections::{HashMap, VecDeque};
-use std::time::Duration;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::LazyLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use stratum_core::binary_sv2::{Sv2OptionOwned, U256Owned};
 use stratum_core::bitcoin::hashes::hex::DisplayHex;
@@ -805,6 +807,30 @@ impl Extranonce {
 /// How many SV1 jobs the gate remembers, oldest dropped first.
 const SV1_JOBS: usize = 64;
 
+/// A job on an SV1 miner's connection.
+#[derive(Debug)]
+struct Sv1Job {
+    id: u32,
+    /// `id` in hex, as the miner knows it.
+    miners_id: String,
+    pools_id: String,
+    version: u32,
+    /// The bits of the version that the miner may roll.
+    version_mask: u32,
+}
+
+/// An id that no miner has seen on a job before. A miner may keep the job it has
+/// when it is sent one of the same id, even over a reconnect, and pools begin
+/// with the same ids again when they restart. Begins with the time, so that a
+/// restart of the proxy does not repeat them either.
+fn fresh_job_id() -> u32 {
+    static NEXT: LazyLock<AtomicU32> = LazyLock::new(|| {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        AtomicU32::new(now.map_or(1, |now| now.as_secs() as u32))
+    });
+    NEXT.fetch_add(1, Ordering::Relaxed).max(1)
+}
+
 /// [`ShareGate`] for an SV1 miner, whichever protocol the pool speaks: the
 /// `mining.notify` lines the miner receives become the tracked jobs, its
 /// `mining.submit` becomes the share checked against them, and the pool's
@@ -813,15 +839,8 @@ const SV1_JOBS: usize = 64;
 #[derive(Debug)]
 pub struct Sv1Gate {
     gate: ShareGate,
-    /// The pool's string job id → the tracked job's id.
-    job_ids: HashMap<String, u32>,
-    /// `(pool job id, tracked id)` oldest first, for eviction. A pool may send
-    /// a job id again; the entry it replaced must not evict the new mapping.
-    job_order: VecDeque<(String, u32)>,
-    /// Tracked job id → that job's block version and the bits of it the miner
-    /// may roll, to rebuild a rolled version.
-    job_versions: HashMap<u32, (u32, u32)>,
-    next_job_id: u32,
+    /// The last jobs, oldest first, at most [`SV1_JOBS`].
+    jobs: VecDeque<Sv1Job>,
     /// What the last job was for.
     block: Option<translate::Block>,
     /// The miner difficulty last sent, so an unchanged one is not repeated.
@@ -851,10 +870,7 @@ impl Sv1Gate {
                 0.0,
             ),
             extranonce,
-            job_ids: HashMap::new(),
-            job_order: VecDeque::new(),
-            job_versions: HashMap::new(),
-            next_job_id: 1,
+            jobs: VecDeque::new(),
             block: None,
             sent_difficulty: None,
             version_mask: translate::VERSION_ROLLING_MASK,
@@ -894,13 +910,19 @@ impl Sv1Gate {
         self.extranonce.before_rolled.to_lower_hex_string() + extranonce2
     }
 
-    /// See [`ShareGate::follows`]; `job_id` is the pool's.
+    /// The job the miner knows as `job_id`.
+    fn job(&self, job_id: &str) -> Option<&Sv1Job> {
+        self.jobs.iter().rev().find(|job| job.miners_id == job_id)
+    }
+
+    /// What the pool calls the job that the miner knows as `job_id`.
+    pub fn job_id_for_pool(&self, job_id: &str) -> Option<&str> {
+        self.job(job_id).map(|job| job.pools_id.as_str())
+    }
+
+    /// See [`ShareGate::follows`]; `job_id` is the miner's.
     pub fn follows(&self, job_id: &str) -> bool {
-        self.gate.is_tracking()
-            && self
-                .job_ids
-                .get(job_id)
-                .is_none_or(|id| self.gate.follows(*id))
+        self.gate.is_tracking() && self.job(job_id).is_none_or(|job| self.gate.follows(job.id))
     }
 
     /// The miner was told to roll the bits of `mask`.
@@ -908,15 +930,15 @@ impl Sv1Gate {
         self.version_mask = mask;
     }
 
-    /// See [`ShareGate::billed`]; `job_id` is the pool's.
+    /// See [`ShareGate::billed`]; `job_id` is the miner's.
     pub fn billed(&self, job_id: &str) -> f64 {
-        // Tracked ids start at 1, so 0 is a job the gate does not know.
-        let id = self.job_ids.get(job_id).copied().unwrap_or(0);
-        self.gate.billed(id)
+        // 0 is no job's id.
+        self.gate.billed(self.job(job_id).map_or(0, |job| job.id))
     }
 
     /// Process one line on its way to the miner. A `mining.notify` is tracked
-    /// and gets the pool's part of the extranonce; a `mining.set_difficulty` is
+    /// and gets the pool's part of the extranonce and an id of the proxy's; a
+    /// `mining.set_difficulty` is
     /// the pool's and becomes a line carrying the miner difficulty, or nothing
     /// when that did not move.
     pub fn line_to_miner(&mut self, line: String) -> Option<String> {
@@ -938,6 +960,7 @@ impl Sv1Gate {
         let extranonce = self.extranonce.in_coinbase.to_lower_hex_string();
         let first_part = params.get(2)?.as_str()?.to_string() + &extranonce;
         params[2] = first_part.into();
+        params[0] = self.jobs.back()?.miners_id.as_str().into();
         // As the gate reads it, whatever way the miner would. On a new block the
         // jobs before are over even if the pool does not say so.
         let clean_jobs = (new_block || translate::clean_jobs(params)).into();
@@ -961,20 +984,17 @@ impl Sv1Gate {
 
     /// Returns whether the job starts a new block.
     fn on_notify(&mut self, notify: &server_to_client::Notify) -> bool {
-        let id = self.next_job_id;
-        self.next_job_id = self.next_job_id.wrapping_add(1);
-        if self.job_order.len() >= SV1_JOBS {
-            if let Some((old, old_id)) = self.job_order.pop_front() {
-                self.job_versions.remove(&old_id);
-                if self.job_ids.get(&old) == Some(&old_id) {
-                    self.job_ids.remove(&old);
-                }
-            }
+        let id = fresh_job_id();
+        if self.jobs.len() >= SV1_JOBS {
+            self.jobs.pop_front();
         }
-        self.job_ids.insert(notify.job_id.clone(), id);
-        self.job_order.push_back((notify.job_id.clone(), id));
-        self.job_versions
-            .insert(id, (notify.version.0, self.version_mask));
+        self.jobs.push_back(Sv1Job {
+            id,
+            miners_id: format!("{id:x}"),
+            pools_id: notify.job_id.clone(),
+            version: notify.version.0,
+            version_mask: self.version_mask,
+        });
         let as_future = translate::is_new_block(notify, &mut self.block);
         match translate::sv1_notify_to_sv2_job(notify, 0, id, as_future, true) {
             Ok((job, prev)) => {
@@ -1004,15 +1024,16 @@ impl Sv1Gate {
 
     /// Judge the miner's `mining.submit`.
     pub fn check(&mut self, submit: &client_to_server::Submit) -> Verdict {
-        let Some(&id) = self.job_ids.get(&submit.job_id) else {
+        let Some(job) = self.job(&submit.job_id) else {
             return self.gate.unplaced();
         };
-        let Some(&(version, mask)) = self.job_versions.get(&id) else {
-            return self.gate.unplaced();
-        };
+        let version = job.version;
         let mut keyed = submit.clone();
-        keyed.job_id = id.to_string();
-        let mask = submit.version_bits.as_ref().map(|_| HexU32Be(mask));
+        keyed.job_id = job.id.to_string();
+        let mask = submit
+            .version_bits
+            .as_ref()
+            .map(|_| HexU32Be(job.version_mask));
         match stratum_core::stratum_translation::sv1_to_sv2::build_sv2_submit_shares_extended_from_sv1_submit(
             &keyed, 0, 0, version, mask,
         ) {

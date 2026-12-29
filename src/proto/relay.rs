@@ -408,6 +408,11 @@ impl Session {
                         if let Some(first) = arr.first_mut() {
                             *first = json!(up_worker);
                         }
+                        if let Some(Value::String(job_id)) = arr.get_mut(1) {
+                            if let Some(pools) = i.gate.job_id_for_pool(job_id) {
+                                *job_id = pools.to_string();
+                            }
+                        }
                         if let Some(Value::String(extranonce2)) = arr.get_mut(2) {
                             *extranonce2 = i.gate.extranonce2_for_pool(extranonce2);
                         }
@@ -1471,7 +1476,12 @@ pub(crate) mod sv2_translate_tests {
     struct MockSv1Miner {
         lines: tokio::io::Lines<TokioBufReader<tokio::net::tcp::OwnedReadHalf>>,
         write: tokio::net::tcp::OwnedWriteHalf,
+        /// The id of the last job it was sent.
+        job: String,
     }
+
+    /// Stands for the last job's id in what a [`MockSv1Miner`] sends.
+    const JOB: &str = "the job";
 
     impl MockSv1Miner {
         async fn connect(addr: std::net::SocketAddr) -> Self {
@@ -1483,25 +1493,35 @@ pub(crate) mod sv2_translate_tests {
             Self {
                 lines: TokioBufReader::new(r).lines(),
                 write: w,
+                job: String::new(),
             }
         }
         async fn send(&mut self, line: &str) {
+            if line.contains(JOB) && self.job.is_empty() {
+                self.read_method("mining.notify").await;
+            }
+            let line = line.replace(JOB, &self.job) + "\n";
             self.write.write_all(line.as_bytes()).await.unwrap();
-            self.write.write_all(b"\n").await.unwrap();
         }
-        /// Read until a request/notification with `method`; return its params.
-        async fn read_method(&mut self, method: &str) -> Value {
+        /// The next message, or `None` once the connection is closed.
+        async fn next(&mut self) -> Option<RpcMessage> {
             loop {
-                let line = self
-                    .lines
-                    .next_line()
-                    .await
-                    .unwrap()
-                    .expect("miner stream open");
+                let line = self.lines.next_line().await.unwrap()?;
                 if line.trim().is_empty() {
                     continue;
                 }
                 let msg = RpcMessage::parse(&line).unwrap();
+                if msg.method.as_deref() == Some("mining.notify") {
+                    let job = msg.params.as_ref().unwrap()[0].as_str().unwrap();
+                    self.job = job.to_string();
+                }
+                return Some(msg);
+            }
+        }
+        /// Read until a request/notification with `method`; return its params.
+        async fn read_method(&mut self, method: &str) -> Value {
+            loop {
+                let msg = self.next().await.expect("miner stream open");
                 if msg.method.as_deref() == Some(method) {
                     return msg.params.unwrap_or(Value::Null);
                 }
@@ -1510,16 +1530,7 @@ pub(crate) mod sv2_translate_tests {
         /// Read until a response with `id`; return its `result`.
         async fn read_response(&mut self, id: i64) -> Value {
             loop {
-                let line = self
-                    .lines
-                    .next_line()
-                    .await
-                    .unwrap()
-                    .expect("miner stream open");
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let msg = RpcMessage::parse(&line).unwrap();
+                let msg = self.next().await.expect("miner stream open");
                 if msg.method.is_none() && msg.id == Some(json!(id)) {
                     return msg.result.unwrap_or(Value::Null);
                 }
@@ -1861,7 +1872,7 @@ pub(crate) mod sv2_translate_tests {
     /// order is billed.
     async fn billed_on_a_raising_pool(ids: [i64; 2]) -> (u64, f64) {
         let share = |id: i64| {
-            let params = json!(["bc1qSELLER.rig1", "1", "00000000", "65000000", "600d600d"]);
+            let params = json!(["bc1qSELLER.rig1", JOB, "00000000", "65000000", "600d600d"]);
             json!({"id": id, "method": "mining.submit", "params": params})
         };
         billed_for(ids.map(share)).await
@@ -1911,13 +1922,16 @@ pub(crate) mod sv2_translate_tests {
             json!({"id": id, "method": "mining.submit", "params": params})
         };
         let surplus = [json!("1fffe000"), json!("surplus")];
-        let requests = [share(4, json!("01"), &[]), share(5, json!("1"), &surplus)];
+        let requests = [
+            share(4, json!(format!("0{JOB}")), &[]),
+            share(5, json!(JOB), &surplus),
+        ];
         assert_eq!(billed_for(requests).await, (1, 1000.0));
     }
 
     #[tokio::test]
     async fn another_requests_answer_does_not_bill_a_share_with_its_id() {
-        let params = json!(["bc1qSELLER.rig1", "1", "00000000", "65000000", "deadbeef"]);
+        let params = json!(["bc1qSELLER.rig1", JOB, "00000000", "65000000", "deadbeef"]);
         let bad_share = json!({"id": 5, "method": "mining.submit", "params": params});
         let suggest = json!({"id": 5, "method": "mining.suggest_difficulty", "params": [9000]});
         assert_eq!(billed_for([suggest, bad_share]).await, (0, 0.0));
@@ -2006,7 +2020,7 @@ pub(crate) mod sv2_translate_tests {
             if step == "rented" {
                 // Only a rig that delivers can be rented.
                 miner.read_method("mining.notify").await;
-                let share = json!([worker, "1", "00000000", "65000000", "600d600d"]);
+                let share = json!([worker, JOB, "00000000", "65000000", "600d600d"]);
                 let share = json!({"id": 9, "method": "mining.submit", "params": share});
                 miner.send(&share.to_string()).await;
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2250,7 +2264,7 @@ pub(crate) mod sv2_translate_tests {
         await_rented_on(&registry, worker, &primary.url).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         for id in 10..15 {
-            let params = json!([worker, "1", "00000000", "65000000", "600d600d"]);
+            let params = json!([worker, JOB, "00000000", "65000000", "600d600d"]);
             let submit = json!({"id": id, "method": "mining.submit", "params": params});
             miner.send(&submit.to_string()).await;
         }
@@ -2310,7 +2324,7 @@ pub(crate) mod sv2_translate_tests {
             miner
                 .send(
                     &json!({"id": id, "method": "mining.submit",
-                        "params": [worker, "1", "00000000", "65000000", "600d600d"]})
+                        "params": [worker, JOB, "00000000", "65000000", "600d600d"]})
                     .to_string(),
                 )
                 .await;

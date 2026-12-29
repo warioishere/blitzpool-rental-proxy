@@ -454,10 +454,8 @@ fn sv1_gate() -> (Sv1Gate, String) {
     // difficulty resolves, so the pool target is set as a target.
     let mut g = sv1_gate_on(Some(up()));
     g.gate.force_downstream(Target::from_le_bytes(down()));
-    let line = notify_line();
-    let job_id = translate::notify_from_line(&line).unwrap().job_id;
-    assert!(g.line_to_miner(line).is_some(), "a notify passes through");
-    (g, job_id)
+    let line = g.line_to_miner(notify_line()).expect("a notify passes");
+    (g, job_id_in(&line))
 }
 
 #[test]
@@ -511,24 +509,34 @@ fn sv1_lines_are_read_as_pools_send_them() {
     assert!(translate::notify_from_line(&v.to_string()).is_some());
 }
 
+/// The job id in a `mining.notify` line.
+fn job_id_in(line: &str) -> String {
+    translate::notify_from_line(line).unwrap().job_id
+}
+
 #[test]
-fn a_reused_sv1_job_id_survives_its_older_entry_being_evicted() {
-    let mut g = sv1_gate_on(Some(up()));
-    let base: serde_json::Value = serde_json::from_str(&notify_line()).unwrap();
-    let with_id = |id: &str, clean: bool| {
-        let mut v = base.clone();
-        v["params"][0] = serde_json::json!(id);
-        v["params"][8] = serde_json::json!(clean);
-        format!("{v}\n")
-    };
-    g.line_to_miner(with_id("x", true));
-    for i in 0..(SV1_JOBS - 2) {
-        g.line_to_miner(with_id(&format!("j{i}"), false));
+fn a_miner_never_gets_the_same_job_id_twice() {
+    // The pool restarts and begins with its ids again.
+    let mut told = Vec::new();
+    for _ in 0..2 {
+        let mut g = sv1_gate_on(Some(up()));
+        for _ in 0..2 {
+            let miners = job_id_in(&g.line_to_miner(notify_line()).unwrap());
+            let pools = job_id_in(&notify_line());
+            assert_eq!(g.job_id_for_pool(&miners), Some(pools.as_str()));
+            told.push(miners);
+        }
+        assert_eq!(g.job_id_for_pool("0"), None);
+        assert_eq!(g.job_id_for_pool("not hex"), None);
+        for _ in 0..SV1_JOBS {
+            g.line_to_miner(notify_line());
+        }
+        assert_eq!(g.job_id_for_pool(told.last().unwrap()), None);
+        assert_eq!(g.jobs.len(), SV1_JOBS);
     }
-    g.line_to_miner(with_id("x", false));
-    // One more evicts the first "x" entry; the second must stay mapped.
-    g.line_to_miner(with_id("last", false));
-    assert!(g.job_ids.contains_key("x"));
+    told.sort();
+    told.dedup();
+    assert_eq!(told.len(), 4);
 }
 
 #[test]
@@ -745,9 +753,7 @@ fn a_share_is_rebuilt_with_the_mask_its_job_was_sent_under() {
     let mut g = sv1_gate_on(Some(up()));
     g.gate.force_downstream(Target::from_le_bytes(down()));
     g.set_version_mask(0);
-    let line = notify_line();
-    let job_id = translate::notify_from_line(&line).unwrap().job_id;
-    g.line_to_miner(line);
+    let job_id = job_id_in(&g.line_to_miner(notify_line()).unwrap());
     // The next job may be rolled again; a share on this one may still come.
     g.set_version_mask(translate::VERSION_ROLLING_MASK);
     let mut share = submit_line(&job_id, nonce_where(|h| le_leq(h, &up())));
@@ -812,8 +818,10 @@ fn an_sv1_miner_and_its_pool_build_the_same_coinbase() {
             format!("{coinb1}{}{miners}c2", hex(&MINER_EXTRANONCE1)),
             format!("c1{extranonce1}{extranonce2}c2")
         );
-        // Nothing else about the job changes.
-        assert_eq!(line, notify(coinb1));
+        // Nothing else about the job changes, but for its id.
+        let mut same = notify(coinb1);
+        same["params"][0] = line["params"][0].clone();
+        assert_eq!(line, same);
     }
     assert!(Sv1Gate::new(&[1], POOL_EXTRANONCE2_MIN - 1, None).is_none());
 }

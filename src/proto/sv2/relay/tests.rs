@@ -5213,16 +5213,23 @@ async fn sv1_jobs_from(frames: Vec<Sv2Frame>) -> Option<[Value; 2]> {
 #[tokio::test]
 async fn an_sv1_miner_gets_the_job_the_sv2_pool_activates() {
     // Two jobs for the next block; the pool then activates the first.
-    let [first, prev] = coinbase_job(7, 1);
-    let [second, _] = coinbase_job(7, 2);
-    let [third, prev3] = coinbase_job(7, 3);
+    let numbered = |id: u32| {
+        let [mut job, prev] = coinbase_job(7, id);
+        let mut job = parse_new_extended_job(&mut job).unwrap();
+        job.version = id;
+        let job = AnyMessageOwned::Mining(MiningOwned::NewExtendedMiningJob(job));
+        [wire::frame_from(job), prev]
+    };
+    let ([first, prev], [second, _], [third, prev3]) = (numbered(1), numbered(2), numbered(3));
+    let version = |job: &Value| job[5].as_str().unwrap().to_string();
     let again = vec![first.clone(), prev.clone(), prev.clone()];
     let [a, b] = sv1_jobs_from(vec![first, second, prev, third, prev3])
         .await
         .expect("dropped");
-    assert_eq!((a[0].clone(), b[0].clone()), (json!("1"), json!("3")));
+    assert_eq!([version(&a), version(&b)], ["00000001", "00000003"]);
     let [a, b] = sv1_jobs_from(again).await.expect("dropped");
-    assert_eq!((a[0].clone(), b[0].clone()), (json!("1"), json!("1")));
+    assert_eq!([version(&a), version(&b)], ["00000001", "00000001"]);
+    assert_ne!(a[0], b[0], "the same job again has an id of its own");
 }
 
 #[tokio::test]
@@ -5269,8 +5276,8 @@ async fn an_sv1_miners_share_keeps_the_version_of_a_job_that_forbids_rolling() {
         job,
     )));
     let (mut lines, mut w, mut shares) = sv1_miner_on(vec![job, prev]).await;
-    sv1_read_until(&mut lines, |v| v["method"] == json!("mining.notify")).await;
-    let share = json!({"id": 9, "method": "mining.submit", "params": [RIG, "1", "00000000", "65000000", "600d600d", "00000000"]});
+    let job = sv1_read_until(&mut lines, |v| v["method"] == json!("mining.notify")).await;
+    let share = json!({"id": 9, "method": "mining.submit", "params": [RIG, job["params"][0], "00000000", "65000000", "600d600d", "00000000"]});
     w.write_all(format!("{share}\n").as_bytes()).await.unwrap();
     let version = tokio::time::timeout(Duration::from_secs(3), shares.recv()).await;
     assert_eq!(version.expect("no share"), Some(0x2000_4000));
@@ -5698,9 +5705,9 @@ async fn rejects_end_the_rental(sv2_miner: bool, sv2_pool: bool) -> Option<Strin
                 .await
                 .unwrap();
         }
-        sv1_read_until(&mut lines, |v| v["method"] == json!("mining.notify")).await;
+        let job = sv1_read_until(&mut lines, |v| v["method"] == json!("mining.notify")).await;
         for id in 10..10 + crate::orders::FIRST_ANSWERS {
-            let share = json!([RIG, "1", "00000000", "65000000", "600d600d"]);
+            let share = json!([RIG, job["params"][0], "00000000", "65000000", "600d600d"]);
             let share = json!({"id": id, "method": "mining.submit", "params": share});
             w.write_all(format!("{share}\n").as_bytes()).await.unwrap();
             let answer = sv1_read_until(&mut lines, |v| v["id"] == json!(id)).await;
@@ -5799,9 +5806,9 @@ async fn an_sv1_miner_is_billed_at_the_target_its_sv2_pool_eased_to() {
     w.write_all(format!("{hello}\n{login}\n").as_bytes())
         .await
         .unwrap();
-    sv1_read_until(&mut lines, |v| v["method"] == json!("mining.notify")).await;
+    let job = sv1_read_until(&mut lines, |v| v["method"] == json!("mining.notify")).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let share = json!([RIG, "1", "00000000", "65000000", "600d600d"]);
+    let share = json!([RIG, job["params"][0], "00000000", "65000000", "600d600d"]);
     for id in [8, 9] {
         let share = json!({"id": id, "method": "mining.submit", "params": share});
         w.write_all(format!("{share}\n").as_bytes()).await.unwrap();
