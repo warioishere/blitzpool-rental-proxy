@@ -572,6 +572,10 @@ struct Inner {
     vardiff: Option<JoinHandle<()>>,
     /// Set by [`retire_rig`]: the rig is out of service.
     retired: bool,
+    /// On the rental's fallback because the primary grants its miners too few
+    /// version bits. No other miner is to join it, and it says nothing about how
+    /// the primary does.
+    misfit: bool,
     /// True from an upstream's install until its reader ends; see
     /// [`crate::session::live_rental`].
     upstream_alive: bool,
@@ -980,6 +984,17 @@ impl Sv2Session {
     pub async fn upstream(&self) -> (Routing, UpstreamTarget) {
         let i = self.inner.lock().await;
         (i.routing.clone(), i.active.target.clone())
+    }
+
+    /// Whether the rental's primary does not suit its miners.
+    pub async fn is_misfit(&self) -> bool {
+        self.inner.lock().await.misfit
+    }
+
+    /// The rental's primary is seen to grant these version bits.
+    pub async fn primary_grants(&self, granted: u32) {
+        let misfit = self.version_bits().await & !granted != 0;
+        self.inner.lock().await.misfit = misfit;
     }
 
     /// The version bits a pool must let the rig's miners roll.
@@ -1861,8 +1876,15 @@ impl Sv2Session {
             }
             Err(f) => {
                 f.allow_translation(&target)?;
-                let conn = connect_sv1_upstream(&target, &up_ident, &spec).await?;
-                note_sv1(&target, true);
+                let conn = connect_sv1_upstream(&target, &up_ident, &spec).await;
+                if conn
+                    .as_ref()
+                    .err()
+                    .is_none_or(|e| e.is::<TooFewVersionBits>())
+                {
+                    note_sv1(&target, true);
+                }
+                let conn = conn?;
                 self.install_sv1_translate_initial(conn, spec, up_ident, target, routing, member)
                     .await
             }
@@ -2297,6 +2319,7 @@ async fn join_rig(
                     supervisor: None,
                     vardiff: None,
                     retired: false,
+                    misfit: false,
                     upstream_alive: false,
                     idle_token: 0,
                 }),
@@ -2311,14 +2334,17 @@ async fn join_rig(
             // initial channel and receives that channel's per-channel frames.
             let member_id = session.inner.lock().await.add_member(to_miner.clone());
 
-            let install = |target| {
-                session.connect_and_install_initial(
-                    target,
-                    spec.clone(),
-                    worker,
-                    place.routing(),
-                    member_id,
-                )
+            let install = |target| async {
+                let (spec, routing) = (spec.clone(), place.routing());
+                let installed = session
+                    .connect_and_install_initial(target, spec, worker, routing, member_id)
+                    .await;
+                if let Err(e) = &installed {
+                    if e.is::<TooFewVersionBits>() {
+                        session.inner.lock().await.misfit = true;
+                    }
+                }
+                installed
             };
             let upstream = ctx.connect(&place, install).await;
             let upstream = match upstream {
@@ -2360,7 +2386,7 @@ async fn join_rig(
 
             // Become the bundle target for this worker only if the upstream is SV2
             // (a translated SV1 rig can't multiplex) and the slot is still free.
-            if !session.is_translating().await {
+            if !session.is_translating().await && !session.is_misfit().await {
                 ctx.sv2_rigs.insert_if_absent(worker, session.clone()).await;
             }
             drop(hold);

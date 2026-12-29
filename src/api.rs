@@ -383,7 +383,7 @@ async fn set_seller(
     };
     let identity = crate::proto::relay::upstream_worker(&target.user, &worker);
     let miners = s.registry.miners(&worker).await;
-    crate::probe::leaves_enough(&target, &identity, miners)
+    crate::probe::suits(&target, &identity, miners)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     // Last, so that it still holds when the rig is stored.

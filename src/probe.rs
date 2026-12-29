@@ -19,7 +19,7 @@ use crate::chain::Electrum;
 use crate::control::Protocol;
 use crate::proto::sv1;
 use crate::proto::sv2::relay::codec::{parse_new_extended_job, parse_set_new_prev_hash};
-use crate::proto::sv2::relay::{open_on, probe_sv2, ProbeFailure, Read, Write};
+use crate::proto::sv2::relay::{open_on, probe_sv2, ProbeFailure, Read, TooFewVersionBits, Write};
 use crate::proto::{connect_tcp, translate, LoginRefused};
 use crate::registry::Miners;
 use crate::session::UpstreamTarget;
@@ -82,6 +82,8 @@ pub struct PoolJob {
     pub height: u64,
     /// The block the job builds on.
     pub prev_hash: BlockHash,
+    /// The version bits the pool lets its miners roll.
+    pub version_bits: u32,
 }
 
 /// Probe a rental's pools at once: the primary and, when given, the fallback,
@@ -114,24 +116,27 @@ pub async fn probe_pools(
 /// How long registering a rig waits for its pool.
 const IDLE_POOL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Whether a seller's own pool leaves the rig's `miners` enough extranonce, as far
-/// as it says so in time. A pool that is down just now may be registered.
-pub async fn leaves_enough(
-    target: &UpstreamTarget,
-    identity: &str,
-    miners: Miners,
-) -> Result<(), String> {
-    if !miners.may_have_sv1() {
+/// Whether a seller's own pool suits the rig's `miners`, as far as it says so in
+/// time. A pool that is down just now may be registered.
+pub async fn suits(target: &UpstreamTarget, identity: &str, miners: Miners) -> Result<(), String> {
+    if !miners.may_have_sv1() && miners.version_bits == 0 {
         return Ok(());
     }
     let handshake = tokio::time::timeout(IDLE_POOL_TIMEOUT, sv1::connect_pool(target, identity));
-    match handshake.await {
-        Ok(Ok(conn)) if conn.extranonce2_size < POOL_EXTRANONCE2_MIN.into() => Err(format!(
-            "the pool leaves its miners {} bytes of extranonce2; at least {POOL_EXTRANONCE2_MIN} are needed",
-            conn.extranonce2_size
-        )),
-        _ => Ok(()),
+    let Ok(Ok(conn)) = handshake.await else {
+        return Ok(());
+    };
+    let (rolled, least) = (conn.extranonce2_size, POOL_EXTRANONCE2_MIN);
+    if miners.may_have_sv1() && rolled < least.into() {
+        return Err(format!(
+            "the pool leaves its miners {rolled} bytes of extranonce2; at least {least} are needed"
+        ));
     }
+    let (granted, needed) = (conn.version_rolling.mask(), miners.version_bits);
+    if needed & !granted != 0 {
+        return Err(TooFewVersionBits { granted, needed }.to_string());
+    }
+    Ok(())
 }
 
 /// Probe one pool. `identity` is the worker it is logged in as, the one the
@@ -263,7 +268,7 @@ async fn sv1_first_job(
         .iter()
         .find_map(|l| translate::notify_from_line(l))
     {
-        return job_from_notify(&n, Protocol::Sv1);
+        return job_from_notify(&n, Protocol::Sv1, mask);
     }
     let wait = async {
         loop {
@@ -284,7 +289,7 @@ async fn sv1_first_job(
         }
     };
     match tokio::time::timeout(left(deadline, JOB_WAIT), wait).await {
-        Ok(Ok(n)) => job_from_notify(&n, Protocol::Sv1),
+        Ok(Ok(n)) => job_from_notify(&n, Protocol::Sv1, mask),
         Ok(Err(e)) => Err(refuse(
             RefusalCode::NoJob,
             format!("login accepted, no job: {e}"),
@@ -345,7 +350,7 @@ async fn sv2_first_job(
         }
     };
     match tokio::time::timeout(left(deadline, JOB_WAIT), wait).await {
-        Ok(Ok(n)) => job_from_notify(&n, Protocol::Sv2),
+        Ok(Ok(n)) => job_from_notify(&n, Protocol::Sv2, translate::SV2_VERSION_ROLLING_MASK),
         Ok(Err(e)) => Err(refuse(
             RefusalCode::NoJob,
             format!("channel open accepted, no job: {e}"),
@@ -357,7 +362,11 @@ async fn sv2_first_job(
     }
 }
 
-fn job_from_notify(n: &Notify, protocol: Protocol) -> Result<PoolJob, PoolRefusal> {
+fn job_from_notify(
+    n: &Notify,
+    protocol: Protocol,
+    version_bits: u32,
+) -> Result<PoolJob, PoolRefusal> {
     let height = bip34_height(n.coin_base1.as_ref()).ok_or_else(|| {
         refuse(
             RefusalCode::WrongChain,
@@ -374,6 +383,7 @@ fn job_from_notify(n: &Notify, protocol: Protocol) -> Result<PoolJob, PoolRefusa
         protocol,
         height,
         prev_hash: BlockHash::from_byte_array(prev),
+        version_bits,
     })
 }
 
@@ -817,6 +827,23 @@ pub(crate) mod tests {
             };
             assert_eq!(refusal.code, want, "{rolling:?} {version_bits:08x}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_sellers_pool_has_to_suit_the_miners_he_has() {
+        let sv2 = |version_bits| Miners {
+            sv2: true,
+            version_bits,
+            ..Default::default()
+        };
+        let offline = Miners::default();
+        let four_bytes = sv1_pool(Sv1Pool::Leaves(4)).await;
+        assert!(suits(&four_bytes, "w", offline).await.is_err());
+        assert!(suits(&four_bytes, "w", sv2(0)).await.is_ok());
+        let usual = sv1_pool(Sv1Pool::Rolls(Rolling::Grants("1fffe000"))).await;
+        assert!(suits(&usual, "w", offline).await.is_ok());
+        assert!(suits(&usual, "w", sv2(0x1fff_e000)).await.is_ok());
+        assert!(suits(&usual, "w", sv2(0x1fff_ffe0)).await.is_err());
     }
 
     #[tokio::test]

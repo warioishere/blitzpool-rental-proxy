@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use tracing::info;
 
 use crate::chain::Electrum;
+use crate::control::AnySession;
 use crate::orders::{now_ms, Order, OrderStore};
 use crate::proto::sv2::relay::Sv2RigRegistry;
 use crate::registry::Registry;
@@ -177,9 +178,22 @@ impl Failback {
             }
             round.probed.push(order.id.clone());
             let identity = crate::proto::relay::upstream_worker(&order.target.user, &order.worker);
-            let miners = registry.miners(&order.worker).await;
+            // A miner that needs more version bits than the primary grants stays
+            // where it is, and the others go back without it.
+            let mut miners = registry.miners(&order.worker).await;
+            miners.version_bits = 0;
             match crate::probe::probe_pool(&order.target, &identity, miners, chain).await {
-                Ok(_) => track.pass(),
+                Ok(job) => {
+                    for session in registry.get_all(&order.worker).await {
+                        if let AnySession::Sv2(s) = session {
+                            s.primary_grants(job.version_bits).await;
+                        }
+                    }
+                    if pool_in_use(&order, registry).await != Some(Pool::Fallback) {
+                        continue;
+                    }
+                    track.pass()
+                }
                 Err(_) => track.fail(),
             }
             if track.passes < FAILBACK_PASSES {
@@ -229,13 +243,21 @@ enum Pool {
 }
 
 /// The pool `order`'s rig mines the rental on: the fallback as soon as one of
-/// its sessions does, `None` when none mines the rental at all.
+/// its sessions does, `None` when none mines the rental at all. Those that the
+/// primary does not suit are left out.
 async fn pool_in_use(order: &Order, registry: &Registry) -> Option<Pool> {
     let fallback = order.fallback.as_ref().filter(|f| **f != order.target);
     let mut used = None;
     for session in registry.get_all(&order.worker).await {
         let (routing, pool) = session.upstream().await;
         if routing.order_id() != Some(order.id.as_str()) {
+            continue;
+        }
+        let misfit = match &session {
+            AnySession::Sv1(_) => false,
+            AnySession::Sv2(s) => s.is_misfit().await,
+        };
+        if misfit {
             continue;
         }
         if Some(&pool) == fallback {

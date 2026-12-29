@@ -12,9 +12,9 @@ use crate::proto::translate::{SV2_VERSION_ROLLING_MASK, VERSION_ROLLING_MASK};
 /// `SetupConnection.flags`: the miner needs jobs it may roll the version of.
 const REQUIRES_VERSION_ROLLING: u32 = 1 << 2;
 
-/// How long a device has to get by on a job. Pools send the next one after 30 to
-/// 60 seconds.
-const JOB_SECS: f64 = 60.0;
+/// How long a device has to get by on a job. Most pools send the next one after
+/// about 30 seconds.
+const JOB_SECS: f64 = 30.0;
 
 /// The device behind an SV2 connection.
 #[derive(Debug, Default)]
@@ -91,10 +91,11 @@ mod tests {
             ("Ultra", "BM1366", 0.43, USUAL),
             ("Hex", "BM1366", 2.6, USUAL),
             ("Supra", "BM1368", 0.62, USUAL),
-            ("SupraHex", "BM1368", 3.75, WIDE),
+            ("SupraHex", "BM1368", 3.75, USUAL),
             ("Gamma", "BM1370", 1.07, USUAL),
             ("GammaTurbo", "BM1370", 2.14, USUAL),
-            ("GammaHex", "BM1370", 8.4, WIDE),
+            ("GammaHex", "BM1370", 8.4, USUAL),
+            ("GammaHex, overclocked", "BM1370", 9.5, WIDE),
             ("NajaDuo", "BM1372/BM1373", 4.5, WIDE),
         ] {
             assert_eq!(bitaxe(chip, terahash), needs, "{board}");

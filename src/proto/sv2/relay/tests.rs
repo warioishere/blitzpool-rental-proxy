@@ -5837,20 +5837,67 @@ async fn a_miner_is_kept_off_an_sv1_pool_that_allows_too_few_version_bits() {
 }
 
 #[tokio::test]
-async fn a_miner_that_does_not_fit_the_primary_mines_on_the_fallback() {
-    use crate::probe::tests::{sv1_pool, Rolling, Sv1Pool};
-    let ctx = sv2_ctx().await;
-    let registry = ctx.registry.clone();
-    let primary = sv1_pool(Sv1Pool::Rolls(Rolling::Grants("1fffe000"))).await;
-    let fallback = spawn_mock_pool(0xFB).await;
-    let order = ctx
-        .orders
-        .create(RIG.into(), primary, Some(fallback), 0, 1.0, 0.0);
-    order.await.unwrap();
-    let addr = spawn_sv2_proxy(ctx).await;
-    let (_max, opened) = open_as_a_bitaxe_max(addr).await;
-    assert_eq!(opened.unwrap(), vec![0xFB; 8]);
-    // What the probe goes by when the rig is rented the next time.
-    let bits = registry.miners(RIG).await.version_bits;
-    assert_eq!(bits, translate::SV2_VERSION_ROLLING_MASK);
+async fn a_miner_that_does_not_fit_the_primary_leaves_the_others_there() {
+    use crate::probe::tests::{sv1_pool, Sv1Pool};
+    for primary_was_down in [false, true] {
+        let ctx = sv2_ctx().await;
+        let (registry, sv2_rigs) = (ctx.registry.clone(), ctx.sv2_rigs.clone());
+        let orders = ctx.orders.clone();
+        let primary = sv1_pool(Sv1Pool::Job {
+            height: 2,
+            prev: [0; 32],
+        })
+        .await;
+        let fallback = spawn_mock_pool(0xFB).await;
+        let order = orders.create(RIG.into(), primary.clone(), Some(fallback), 0, 1.0, 0.0);
+        let order = order.await.unwrap();
+        if primary_was_down {
+            orders.note_pool_failed(&order.id, &primary);
+        }
+        // An SV1 miner of the rig, and the pool it mines on.
+        let sv1_miner = || async {
+            let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = proxy.local_addr().unwrap();
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                let (sock, peer) = proxy.accept().await.unwrap();
+                let _ = crate::proto::relay::handle_seller_miner(sock, peer.to_string(), ctx).await;
+            });
+            let mut miner = TcpStream::connect(addr).await.unwrap();
+            let hello = json!({"id": 1, "method": "mining.subscribe", "params": []});
+            let login = json!({"id": 2, "method": "mining.authorize", "params": [RIG, "x"]});
+            let lines = format!("{hello}\n{login}\n");
+            miner.write_all(lines.as_bytes()).await.unwrap();
+            miner
+        };
+        let addr = spawn_sv2_proxy(ctx.clone()).await;
+        let (_max, opened) = open_as_a_bitaxe_max(addr).await;
+        assert_eq!(opened.unwrap(), vec![0xFB; 8]);
+        // What the probe goes by when the rig is rented the next time.
+        let bits = registry.miners(RIG).await.version_bits;
+        assert_eq!(bits, translate::SV2_VERSION_ROLLING_MASK);
+
+        let mut failback = crate::failback::Failback::default();
+        if primary_was_down {
+            let _sv1 = sv1_miner().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut moved = Vec::new();
+            for _ in 0..3 {
+                moved.extend(
+                    failback
+                        .round(&orders, &registry, &sv2_rigs, None)
+                        .await
+                        .moved,
+                );
+            }
+            assert_eq!(moved, std::slice::from_ref(&order.id));
+        } else {
+            let mut other = MockMiner::connect(addr).await.unwrap();
+            other.setup().await.unwrap();
+            let (_, prefix) = other.open(RIG, 1).await.unwrap();
+            assert_ne!(prefix, vec![0xFB; 8], "taken along to the fallback");
+            let round = failback.round(&orders, &registry, &sv2_rigs, None).await;
+            assert_eq!(round, Default::default(), "nothing to move back");
+        }
+    }
 }
