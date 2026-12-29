@@ -19,7 +19,9 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 
 use crate::proto::lines::{Lines, POOL_LINE};
-use crate::proto::translate::{self, UPSTREAM_PROBE_TIMEOUT, VERSION_ROLLING_MASK};
+use crate::proto::translate::{
+    self, SV2_VERSION_ROLLING_MASK, UPSTREAM_PROBE_TIMEOUT, VERSION_ROLLING_MASK,
+};
 use crate::proto::LOGIN_TIMEOUT;
 use crate::session::UpstreamTarget;
 
@@ -65,7 +67,9 @@ impl RpcMessage {
     /// positive every accepted share is billed at nothing.
     pub fn ends_upstream(&self) -> Option<&'static str> {
         let line = || self.to_line();
-        match self.method.as_deref()? {
+        // Some miners ignore the case of a method, and would do what the proxy
+        // took for something it does not know.
+        match self.method.as_deref()?.to_ascii_lowercase().as_str() {
             "client.reconnect" => Some("the pool sent client.reconnect"),
             "mining.set_difficulty" => translate::set_difficulty_from_line(&line())
                 .is_none_or(|d| d <= 0.0)
@@ -144,12 +148,13 @@ impl RpcMessage {
     }
 
     /// The proxy's own `mining.configure` asking a pool for BIP320 version
-    /// rolling with [`VERSION_ROLLING_MASK`].
+    /// rolling, with all bits an SV2 miner rolls. A pool answers with those of them
+    /// it allows.
     pub fn version_rolling_configure() -> Self {
         Self::request(
             json!(1),
             "mining.configure",
-            json!([["version-rolling"], {"version-rolling.mask": format!("{VERSION_ROLLING_MASK:08x}")}]),
+            json!([["version-rolling"], {"version-rolling.mask": format!("{SV2_VERSION_ROLLING_MASK:08x}")}]),
         )
     }
 
@@ -162,8 +167,8 @@ impl RpcMessage {
         let mask = answer("version-rolling.mask")
             .and_then(Value::as_str)
             .and_then(|s| u32::from_str_radix(s, 16).ok());
-        // Granted without naming a mask: the one asked for.
-        VersionRolling::Granted(mask.unwrap_or(VERSION_ROLLING_MASK) & VERSION_ROLLING_MASK)
+        // Granted without naming a mask: what is usual in SV1.
+        VersionRolling::Granted(mask.unwrap_or(VERSION_ROLLING_MASK) & SV2_VERSION_ROLLING_MASK)
     }
 
     /// The answer to a miner's `mining.configure`: it may roll the bits of
@@ -194,7 +199,7 @@ impl RpcMessage {
         }
         let mask = self.params.as_ref()?.get(0)?.as_str()?;
         let mask = u32::from_str_radix(mask, 16).ok()?;
-        Some(mask & VERSION_ROLLING_MASK)
+        Some(mask & SV2_VERSION_ROLLING_MASK)
     }
 
     /// `mining.set_version_mask` (server → miner): from now on roll the bits of
@@ -217,6 +222,13 @@ pub enum VersionRolling {
 }
 
 impl VersionRolling {
+    /// Whether a miner may roll all the bits usual in SV1. One on a Standard
+    /// channel cannot be told not to. It may roll a few more by SV2's rules, but
+    /// firmware does so only once it has used these up on a job.
+    pub fn is_usual(self) -> bool {
+        self.mask() & VERSION_ROLLING_MASK == VERSION_ROLLING_MASK
+    }
+
     /// The bits a miner may roll there. Of a pool that says nothing that is all
     /// of them: a miner would have rolled them without the proxy too, and many
     /// can do nothing else.
@@ -433,6 +445,19 @@ mod tests {
             ("mining.set_extranonce", json!(["00", -1])),
             ("mining.set_version_mask", json!([5])),
             ("mining.set_difficulty", json!(["much"])),
+        ] {
+            let line = RpcMessage::request(Value::Null, method, params);
+            assert!(line.ends_upstream().is_some(), "{method}");
+        }
+        // Miners that ignore the case would do these.
+        let mut shouted = job(json!(true));
+        shouted.method = Some("Mining.Notify".into());
+        assert!(shouted.ends_upstream().is_some());
+        for (method, params) in [
+            ("Client.Reconnect", json!(["elsewhere", 3333])),
+            ("mining.Set_Difficulty", json!([5])),
+            ("Mining.set_extranonce", json!(["00", 8])),
+            ("MINING.SET_VERSION_MASK", json!(["1fffe000"])),
         ] {
             let line = RpcMessage::request(Value::Null, method, params);
             assert!(line.ends_upstream().is_some(), "{method}");

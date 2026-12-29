@@ -93,6 +93,10 @@ const NTIME_SLACK: u32 = 600;
 #[cfg(test)]
 pub const PROVEN_NONCE: u32 = 0x600d_600d;
 
+/// How many shares [`ShareGate::work`] looks back on, and how many it needs.
+const WORTHS: usize = 32;
+const WORTHS_LEAST: usize = 8;
+
 /// What to do with one share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Verdict {
@@ -103,13 +107,20 @@ pub enum Verdict {
     /// It met the miner target but not the pool's: answer the miner locally
     /// and credit `measured` to the hashrate measurement only.
     Withhold { measured: f64 },
+    /// It solves a block, so it goes to the pool whatever its target.
+    Block { measured: Option<f64> },
 }
 
 impl Verdict {
+    /// Whether the gate proved that the share is worth sending.
+    pub fn proven(&self) -> bool {
+        matches!(self, Verdict::Block { .. }) || self.measured().is_some()
+    }
+
     /// The difficulty this share contributes to the hashrate measurement.
     pub fn measured(&self) -> Option<f64> {
         match *self {
-            Verdict::Forward { measured } => measured,
+            Verdict::Forward { measured } | Verdict::Block { measured } => measured,
             Verdict::Withhold { measured } => Some(measured),
         }
     }
@@ -187,8 +198,8 @@ pub struct ShareGate {
     /// The version bits the pool lets its miners roll in the jobs to come, where
     /// that is less than SV2 allows.
     version_mask: u32,
-    /// The miner rolled others.
-    overrolled: bool,
+    /// What the last measured shares were really worth, at most [`WORTHS`].
+    worths: VecDeque<f64>,
     vardiff: VardiffState,
     /// Hashrate estimate (H/s) that sizes the miner target.
     estimate: f32,
@@ -317,7 +328,7 @@ impl ShareGate {
             refused: Vec::new(),
             tip: None,
             version_mask: u32::MAX,
-            overrolled: false,
+            worths: VecDeque::new(),
             vardiff: VardiffState::new().expect("the system clock is past the epoch"),
             estimate: 0.0,
             seed: Seed::Pool,
@@ -529,18 +540,10 @@ impl ShareGate {
         self.version_mask = mask;
     }
 
-    /// Whether the miner rolled version bits its pool does not allow.
-    pub fn overrolled(&self) -> bool {
-        self.overrolled
-    }
-
     /// Whether the pool would arrive at the header of a share on `job_id`.
-    fn may_roll(&mut self, job_id: u32, version: u32) -> bool {
-        let allowed = self
-            .job(job_id)
-            .is_none_or(|j| (version ^ j.version) & !j.version_mask == 0);
-        self.overrolled |= !allowed;
-        allowed
+    fn may_roll(&self, job_id: u32, version: u32) -> bool {
+        self.job(job_id)
+            .is_none_or(|j| (version ^ j.version) & !j.version_mask == 0)
     }
 
     fn refuse(&mut self, job_id: u32) {
@@ -675,6 +678,20 @@ impl ShareGate {
         }
     }
 
+    /// The work behind a share measured at `measured`. A device may keep shares to
+    /// itself that are easier than its chips report: on a target easier than
+    /// that, each one it does send took more work than the target says. The
+    /// easiest of the last ones shows it, as out of n it comes 1/n above the
+    /// difficulty that was really mined.
+    pub fn work(&self, measured: f64) -> f64 {
+        let n = self.worths.len();
+        if n < WORTHS_LEAST {
+            return measured;
+        }
+        let easiest = self.worths.iter().copied().fold(f64::INFINITY, f64::min);
+        measured.max(easiest * n as f64 / (n + 1) as f64)
+    }
+
     /// A share the gate cannot place (no job, no client channel, not
     /// translatable): forwarded unmeasured, but counted toward the share rate.
     pub fn unplaced(&mut self) -> Verdict {
@@ -696,9 +713,15 @@ impl ShareGate {
         let measured = self.measured_for(h, job);
         if measured.is_some() {
             self.placed_since_retarget += 1;
+            if self.worths.len() == WORTHS {
+                self.worths.pop_front();
+            }
+            self.worths.push_back(difficulty(h));
         }
-        // A block always goes up.
-        if block || h <= self.pool_bound(job_id) {
+        if block {
+            return Verdict::Block { measured };
+        }
+        if h <= self.pool_bound(job_id) {
             return Verdict::Forward { measured };
         }
         match measured {
@@ -976,6 +999,11 @@ impl Sv1Gate {
                 self.gate.refuse(id);
             }
         }
+    }
+
+    /// See [`ShareGate::work`].
+    pub fn work(&self, measured: f64) -> f64 {
+        self.gate.work(measured)
     }
 
     /// A `mining.submit` the relay could not parse: forwarded unmeasured,

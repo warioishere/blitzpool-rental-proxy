@@ -44,6 +44,8 @@ pub const UPSTREAM_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// Default BIP320 version-rolling mask advertised to miners and used to extract
 /// the version-rolling bits from a submitted SV2 version field.
 pub const VERSION_ROLLING_MASK: u32 = 0x1fff_e000;
+/// The version bits an SV2 miner may roll in a job that allows rolling (BIP323).
+pub const SV2_VERSION_ROLLING_MASK: u32 = 0x1fff_ffe0;
 
 // ── difficulty / target ─────────────────────────────────────────────
 
@@ -176,13 +178,13 @@ fn notification_params(line: &str, method: &str) -> Option<serde_json::Value> {
 }
 
 /// Whether `notify` starts a new block, given the prev-hash of the job before,
-/// which it replaces. Most pools say so with `clean_jobs`; the prev-hash is what
-/// makes it true.
+/// which it replaces. The prev-hash alone tells: a pool may send `clean_jobs`
+/// within a block, and what is found on the jobs before still solves it.
 pub fn is_new_block(notify: &server_to_client::Notify, last: &mut Option<U256Owned>) -> bool {
     let prev_hash = Some(notify.prev_hash.0.clone());
     let changed = *last != prev_hash;
     *last = prev_hash;
-    notify.clean_jobs || changed
+    changed
 }
 
 /// Build an SV2 `NewExtendedMiningJob` (and, for a block change, the activating

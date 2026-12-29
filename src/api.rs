@@ -375,7 +375,6 @@ async fn set_seller(
     Path(worker): Path<String>,
     Json(req): Json<SellerReq>,
 ) -> Result<Json<Value>, ApiError> {
-    rented_guard(&s, &worker).await?;
     let target = UpstreamTarget {
         url: pool_url(&req.url)?,
         user: req.user,
@@ -383,9 +382,12 @@ async fn set_seller(
         authority_pubkey: authority(req.authority)?,
     };
     let identity = crate::proto::relay::upstream_worker(&target.user, &worker);
-    crate::probe::leaves_enough(&target, &identity)
+    let miners = s.registry.miners(&worker).await;
+    crate::probe::leaves_enough(&target, &identity, miners)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // Last, so that it still holds when the rig is stored.
+    rented_guard(&s, &worker).await?;
     let rig = crate::store::Rig {
         default_pool: target.clone(),
         advertised_ths: req.advertised_ths,
@@ -394,12 +396,10 @@ async fn set_seller(
         max_rental_secs: req.max_rental_secs.max(0),
     };
     s.sellers.set(worker.clone(), rig).await.map_err(db_error)?;
-    // If connected + idle, switch to the new default pool now — to every miner
-    // of the rig (a rented session keeps its buyer target). Force a reconnect
-    // (not a live re-point): the store is already updated above, so the miner
-    // re-handshakes onto the new pool with a clean extranonce/difficulty.
+    // The miners idling on another pool reconnect, and get the one stored above.
     for sess in s.registry.get_all(&worker).await {
-        if matches!(sess.upstream().await.0, Routing::Idle) {
+        let (routing, pool) = sess.upstream().await;
+        if matches!(routing, Routing::Idle) && pool != target {
             sess.force_reconnect();
         }
     }

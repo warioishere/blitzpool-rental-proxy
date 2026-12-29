@@ -87,8 +87,8 @@ impl Sv2RigRegistry {
     /// change of pools under the order the rig is routed to: its routing
     /// names the order, not the pool, so a reconnecting miner would bundle
     /// back onto the replaced pool. Waits on the worker's gate, so a miner
-    /// that resolved the order before the change has registered by the time
-    /// this returns. Returns whether a rig was retired.
+    /// about to join the rig has done so by the time this returns; one that
+    /// connects outside the gate looks again once it is registered. Returns whether a rig was retired.
     pub async fn retire(&self, registry: &crate::registry::Registry, worker: &str) -> bool {
         let gate = self.gate(worker).await;
         let _hold = gate.lock().await;

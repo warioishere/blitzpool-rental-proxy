@@ -31,13 +31,20 @@ pub struct Miners {
     pub standard: bool,
 }
 
+impl Miners {
+    /// What an offline rig comes back with is not known.
+    pub fn may_have_sv1(self) -> bool {
+        self.sv1 || !self.sv2
+    }
+}
+
 #[cfg(test)]
 impl From<Option<crate::control::Protocol>> for Miners {
     fn from(protocol: Option<crate::control::Protocol>) -> Self {
         Self {
             sv1: protocol == Some(crate::control::Protocol::Sv1),
             sv2: protocol == Some(crate::control::Protocol::Sv2),
-            standard: false,
+            ..Self::default()
         }
     }
 }

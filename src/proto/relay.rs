@@ -281,6 +281,7 @@ impl Session {
             return false;
         }
         if let Some(mask) = msg.version_mask() {
+            let mask = mask & translate::VERSION_ROLLING_MASK;
             if let Some(line) = i.set_version_mask(mask) {
                 i.emit(&self.to_miner, line);
             }
@@ -357,12 +358,13 @@ impl Session {
                     Some(submit) => i.gate.check(&submit),
                     None => i.gate.unplaced(),
                 };
-                proven = verdict.measured().is_some();
+                proven = verdict.proven();
                 if let Some(d) = verdict.measured() {
                     let rental = crate::session::live_rental(&i.routing, i.upstream_alive);
                     i.delivery.measured(d, rental, &self.orders);
                     if let Some(order_id) = rental {
-                        self.orders.note_proven(order_id, d, billed);
+                        let work = i.gate.work(d);
+                        self.orders.note_proven(order_id, work, billed);
                     }
                 }
                 if let Verdict::Withhold { .. } = verdict {
@@ -380,6 +382,9 @@ impl Session {
                 // as one the pool left unanswered.
                 Some("mining.submit") if !i.upstream_alive => return,
                 Some("mining.submit") if onward == Onward::Refuse => {
+                    if let Some(order_id) = i.routing.order_id() {
+                        self.orders.note_refused(order_id);
+                    }
                     let reply = RpcMessage::refusal(msg.id, 21, "stale or invalid share");
                     let _ = self.to_miner.send(reply.to_line());
                     return;
@@ -516,7 +521,8 @@ async fn connect_raw(target: &UpstreamTarget, account: &str) -> anyhow::Result<R
                 gate: gate_for(&extranonce1, size, difficulty)?,
                 conn: RawConn::Sv1(conn.read, conn.write),
                 prelude: conn.prelude,
-                version_mask: conn.version_rolling.mask(),
+                // More than that no SV1 miner expects.
+                version_mask: conn.version_rolling.mask() & translate::VERSION_ROLLING_MASK,
             })
         }
         Err(e) if e.is::<sv1::NotSv1>() => {
@@ -1572,6 +1578,20 @@ pub(crate) mod sv2_translate_tests {
         assert_eq!(miner.read_response(4).await, json!(true));
     }
 
+    /// Wait until `worker` is connected and `routing`; returns the pool.
+    async fn await_on(registry: &crate::registry::Registry, worker: &str, routing: &str) -> String {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match registry.aggregated_status(worker).await {
+                    Some(st) if st.routing == routing => return st.upstream_url,
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{worker} should be {routing} within 5s"))
+    }
+
     /// Wait until `worker` mines its rental on `url`.
     async fn await_rented_on(
         registry: &crate::registry::Registry,
@@ -1921,6 +1941,106 @@ pub(crate) mod sv2_translate_tests {
         assert_eq!(billed_on_a_raising_pool([4, 4]).await, (2, 2000.0));
     }
 
+    /// Every change of who the rig mines for drops its miner, which comes back
+    /// where it belongs.
+    #[tokio::test]
+    async fn a_miner_moves_with_each_start_and_end_of_a_rental() {
+        use crate::probe::tests::sv1_pool;
+        use axum::body::Body;
+        use tower::ServiceExt;
+        let worker = "bc1qSELLER.rig1";
+        let job = Sv1Pool::Job {
+            height: 2,
+            prev: [0; 32],
+        };
+        let (own, other, buyers) = (
+            sv1_pool(job.clone()).await,
+            sv1_pool(job.clone()).await,
+            sv1_pool(job).await,
+        );
+        let (ctx, app) = sv1_proxy_state().await;
+        let rig = crate::store::Rig {
+            default_pool: own.clone(),
+            rentable: true,
+            ..Default::default()
+        };
+        ctx.sellers.set(worker.into(), rig).await.unwrap();
+        let (orders, registry) = (ctx.orders.clone(), ctx.registry.clone());
+        tokio::spawn(crate::orders::spawn_expiry(
+            orders.clone(),
+            registry.clone(),
+        ));
+        let call = |method: &str, path: String, body: Value| {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", "Bearer t")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let status = app.oneshot(request).await.unwrap().status();
+                assert!(status.is_success(), "{status}");
+            }
+        };
+        let seller = format!("/api/sellers/{worker}");
+        let idle_on = |pool: &UpstreamTarget, price: f64| {
+            json!({"url": pool.url, "user": pool.user, "pass": pool.password,
+                "price_per_th_day": price})
+        };
+        // One unit of work costs 4295 / 8.64e7 of the price.
+        let rent = json!({"worker": worker, "url": buyers.url, "user": "b",
+            "price_per_th_day": 1e6, "budget": 1.0});
+        let proxy_addr = spawn_sv1_proxy(ctx).await;
+        let mut miner = MockSv1Miner::connect(proxy_addr).await;
+        login_sv1(&mut miner, worker).await;
+        assert_eq!(await_on(&registry, worker, "idle").await, own.url);
+
+        // Only the pool of an idle rig matters to its miners.
+        call("PUT", seller.clone(), idle_on(&own, 5.0)).await;
+        let sent_away = tokio::time::timeout(Duration::from_millis(300), async {
+            while let Ok(Some(_)) = miner.lines.next_line().await {}
+        });
+        assert!(sent_away.await.is_err(), "a new price");
+        call("PUT", seller, idle_on(&other, 5.0)).await;
+        for step in ["idle", "rented", "cancelled", "rented", "used up"] {
+            if step == "rented" {
+                // Only a rig that delivers can be rented.
+                miner.read_method("mining.notify").await;
+                let share = json!([worker, "1", "00000000", "65000000", "600d600d"]);
+                let share = json!({"id": 9, "method": "mining.submit", "params": share});
+                miner.send(&share.to_string()).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                call("POST", "/api/orders".into(), rent.clone()).await;
+            }
+            let now = crate::orders::now_ms();
+            let order = orders.active_for_worker(worker, now).await.unwrap();
+            match (step, order) {
+                ("cancelled", Some(o)) => {
+                    call("DELETE", format!("/api/orders/{}", o.id), json!({})).await
+                }
+                ("used up", Some(o)) => orders.add_work(&o.id, 1e6, 1),
+                _ => {}
+            }
+            // The expiry looks every 5 s, and has to book the work first.
+            tokio::time::timeout(Duration::from_secs(12), await_sv1_closed(&mut miner))
+                .await
+                .unwrap_or_else(|_| panic!("{step}: the miner stays"));
+            miner = MockSv1Miner::connect(proxy_addr).await;
+            login_sv1(&mut miner, worker).await;
+            let (routing, pool) = match step {
+                "rented" => ("rented", &buyers),
+                _ => ("idle", &other),
+            };
+            assert_eq!(
+                await_on(&registry, worker, routing).await,
+                pool.url,
+                "{step}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn deleting_a_rig_drops_its_miners() {
         use crate::probe::tests::sv1_pool;
@@ -1933,9 +2053,11 @@ pub(crate) mod sv2_translate_tests {
             ..Default::default()
         };
         ctx.sellers.set(worker.into(), rig).await.unwrap();
+        let registry = ctx.registry.clone();
         let proxy_addr = spawn_sv1_proxy(ctx).await;
         let mut miner = MockSv1Miner::connect(proxy_addr).await;
         login_sv1(&mut miner, worker).await;
+        await_on(&registry, worker, "idle").await;
         let req = axum::http::Request::delete(format!("/api/sellers/{worker}"))
             .header("authorization", "Bearer t")
             .body(axum::body::Body::empty())
@@ -2014,6 +2136,8 @@ pub(crate) mod sv2_translate_tests {
         for (rolling, moved) in [
             (Rolling::Grants("1fffe000"), None),
             (Rolling::Grants("00c00000"), Some("00c00000")),
+            // More than an SV1 miner expects.
+            (Rolling::Grants("1fffffe0"), None),
             (Rolling::Refuses, Some("00000000")),
             // A pool that ignores the question is no reason to stop a miner
             // that would have rolled them there without the proxy.

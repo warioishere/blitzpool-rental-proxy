@@ -1376,9 +1376,6 @@ const TRANSLATED_JOBS: u32 = 64;
 #[derive(Default)]
 struct Sv1UpState {
     version_rolling: VersionRolling,
-    /// The miner rolls more version bits than the pool allows when it may roll
-    /// any, so it may not.
-    no_rolling: bool,
     user_name: String,
     /// Extended channel (miner rolls its own extranonce) vs Standard (the proxy
     /// assembles the coinbase + folds the merkle root and rolls the extranonce2).
@@ -1431,7 +1428,7 @@ async fn connect_sv1_upstream(
     let conn = sv1::connect_pool(target, user_identity).await?;
     // The miner on a Standard channel cannot be told not to roll the version.
     let mask = conn.version_rolling.mask();
-    if !spec.is_extended() && mask != translate::VERSION_ROLLING_MASK {
+    if !spec.is_extended() && !conn.version_rolling.is_usual() {
         bail!("the pool allows version bits {mask:08x} only, and a standard channel rolls more");
     }
     let initial_diff = conn
@@ -1549,7 +1546,7 @@ fn spawn_sv1_translate_reader(
             let named = RpcMessage::parse(l).ok();
             let mask = named.as_ref().and_then(|m| m.version_mask());
             if !state.lock().await.extended
-                && mask.is_some_and(|mask| mask != translate::VERSION_ROLLING_MASK)
+                && mask.is_some_and(|mask| !VersionRolling::Granted(mask).is_usual())
             {
                 break "the pool allows fewer version bits than the miner rolls".to_string();
             }
@@ -1584,8 +1581,8 @@ async fn handle_sv1_line(
             // SV2 has only yes and no. Its yes covers a few bits more than SV1's
             // mask, and the shares of a miner that rolls those are of no use.
             let version_rolling = s.version_rolling;
-            let all = VersionRolling::Granted(translate::VERSION_ROLLING_MASK);
-            let vra = version_rolling == all && !s.no_rolling;
+            let granted = matches!(version_rolling, VersionRolling::Granted(_));
+            let vra = granted && version_rolling.is_usual();
             if s.extended {
                 s.job_map.insert(
                     jid,
@@ -2057,7 +2054,7 @@ pub(crate) async fn try_pool(target: &UpstreamTarget, account: &str) -> anyhow::
 }
 
 /// How long an SV2 connection may go without naming a worker.
-const FIRST_OPEN_TIMEOUT: Duration = Duration::from_secs(3600);
+const FIRST_OPEN_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 
 /// The pools that lately turned out to speak SV1, and when. To ask one in SV2
 /// first costs seconds, for each miner of a rig, one after the other.
@@ -2425,20 +2422,13 @@ async fn serve_miner(
                         };
                         let (verdict, seq, billed, followed) =
                             judge_submit(channel, mt, &mut frame);
-                        if channel.gate.overrolled() {
-                            if let Some(up) = &inner.sv1_up {
-                                let mut up = up.lock().await;
-                                if !std::mem::replace(&mut up.no_rolling, true) {
-                                    info!(%worker, extended = up.extended, "the miner rolls version bits its SV1 pool does not allow; no rolling from the next job on");
-                                }
-                            }
-                        }
                         if let Some(d) = verdict.measured() {
                             let rental =
                                 crate::session::live_rental(&inner.routing, inner.upstream_alive);
                             inner.delivery.measured(d, rental, &session.orders);
                             if let Some(order_id) = rental {
-                                session.orders.note_proven(order_id, d, billed);
+                                let work = channel.gate.work(d);
+                                session.orders.note_proven(order_id, work, billed);
                             }
                         }
                         if let Verdict::Withhold { measured } = verdict {
@@ -2460,10 +2450,13 @@ async fn serve_miner(
                         if !inner.upstream_alive {
                             continue;
                         }
-                        let proven = verdict.measured().is_some();
+                        let proven = verdict.proven();
                         match onward(&inner.routing, billed, followed, proven) {
                             Onward::Send => {}
                             Onward::Refuse => {
+                                if let Some(order_id) = inner.routing.order_id() {
+                                    session.orders.note_refused(order_id);
+                                }
                                 let refusal =
                                     AnyMessageOwned::Mining(share_rejected(down_cid, seq));
                                 let _ = to_miner.send(wire::frame_from(refusal));

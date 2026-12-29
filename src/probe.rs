@@ -111,9 +111,16 @@ pub async fn probe_pools(
 /// How long registering a rig waits for its pool.
 const IDLE_POOL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Whether a seller's own pool leaves an SV1 miner enough extranonce, as far as
-/// it says so in time. A pool that is down just now may be registered.
-pub async fn leaves_enough(target: &UpstreamTarget, identity: &str) -> Result<(), String> {
+/// Whether a seller's own pool leaves the rig's `miners` enough extranonce, as far
+/// as it says so in time. A pool that is down just now may be registered.
+pub async fn leaves_enough(
+    target: &UpstreamTarget,
+    identity: &str,
+    miners: Miners,
+) -> Result<(), String> {
+    if !miners.may_have_sv1() {
+        return Ok(());
+    }
     let handshake = tokio::time::timeout(IDLE_POOL_TIMEOUT, sv1::connect_pool(target, identity));
     match handshake.await {
         Ok(Ok(conn)) if conn.extranonce2_size < POOL_EXTRANONCE2_MIN.into() => Err(format!(
@@ -205,7 +212,7 @@ fn usable(prefix: usize, rolled: usize, miners: Miners) -> Result<(), PoolRefusa
         return Err(refuse(RefusalCode::NotStratum, detail));
     }
     let least = usize::from(POOL_EXTRANONCE2_MIN);
-    if (miners.sv1 || !miners.sv2) && rolled < least {
+    if miners.may_have_sv1() && rolled < least {
         let detail = format!("an extranonce2 of {rolled} bytes; the rig needs {least}");
         return Err(refuse(RefusalCode::ExtranonceTooSmall, detail));
     }
@@ -242,7 +249,7 @@ async fn sv1_first_job(
         miners,
     )?;
     let mask = conn.version_rolling.mask();
-    if miners.standard && mask != translate::VERSION_ROLLING_MASK {
+    if miners.standard && !conn.version_rolling.is_usual() {
         let detail = format!("version bits {mask:08x} only; the rig's channels roll more");
         return Err(refuse(RefusalCode::NotStratum, detail));
     }
@@ -470,12 +477,12 @@ pub(crate) mod tests {
         QuietBlock,
         /// Like `Silent`, with its own answer to `mining.configure`.
         Rolls(Rolling),
+        /// Sends a job, and rejects every share as `not-wanted`.
+        Rejects,
         /// Accept the login and close the connection.
         HangsUp,
         /// Like `Silent`, sending this line some time after the login.
         Says(&'static str),
-        /// Sends the first of two lines right after the login, the other later.
-        SaysTwice(&'static str),
         /// Sends a job at difficulty 1000, then difficulty 4000, and accepts
         /// every share after a moment, except one with the nonce `deadbeef`.
         /// Answers `mining.suggest_difficulty` with `true`.
@@ -559,6 +566,10 @@ pub(crate) mod tests {
                             json!({"id": id, "result": true, "error": null}),
                             set_difficulty(json!("512"))
                         ),
+                        Some("mining.submit") if matches!(mode, Sv1Pool::Rejects) => {
+                            json!({"id": id, "result": null, "error": [20, "not-wanted", null]})
+                                .to_string()
+                        }
                         Some("mining.submit") if matches!(mode, Sv1Pool::Raises) => {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                             let good = req["params"][4] != json!("deadbeef");
@@ -568,7 +579,7 @@ pub(crate) mod tests {
                             json!({"id": id, "result": true, "error": null}).to_string()
                         }
                         Some("mining.authorize") => match &mode {
-                            Sv1Pool::Retargets => {
+                            Sv1Pool::Retargets | Sv1Pool::Rejects => {
                                 let job = json!({"id": null, "method": "mining.notify", "params": [
                                     "1", sv1_prevhash([0; 32]), COINB1, COINB2, [],
                                     "20000000", "1702f4d5", "65000000", true
@@ -605,15 +616,6 @@ pub(crate) mod tests {
                                 let ok = json!({"id": id, "result": true, "error": null});
                                 let _ = w.write_all(format!("{ok}\n").as_bytes()).await;
                                 return;
-                            }
-                            Sv1Pool::SaysTwice(lines) => {
-                                let ok = json!({"id": id, "result": true, "error": null});
-                                let (first, second) = lines.split_once('\n').unwrap();
-                                if w.write_all(format!("{ok}\n{first}\n").as_bytes()).await.is_err() {
-                                    return;
-                                }
-                                tokio::time::sleep(Duration::from_millis(500)).await;
-                                second.to_string()
                             }
                             Sv1Pool::Says(line) => {
                                 let ok = json!({"id": id, "result": true, "error": null});
@@ -781,21 +783,34 @@ pub(crate) mod tests {
         let both = Miners {
             sv1: true,
             sv2: true,
-            standard: false,
+            ..Default::default()
         };
         let pool = sv1_pool(Sv1Pool::Leaves(4)).await;
         let refusal = probe_pool(&pool, "w", both, None).await.unwrap_err();
         assert_eq!(refusal.code, RefusalCode::ExtranonceTooSmall);
 
-        let pool = sv1_pool(Sv1Pool::Rolls(Rolling::Refuses)).await;
-        for (standard, want) in [(true, RefusalCode::NotStratum), (false, RefusalCode::NoJob)] {
+        // Standard channels cannot be told not to roll.
+        let grants = Rolling::Grants;
+        for (rolling, standard, fits) in [
+            (Rolling::Refuses, true, false),
+            (Rolling::Refuses, false, true),
+            (grants("00c00000"), true, false),
+            (grants("1fffe000"), true, true),
+            (grants("1fffffe0"), true, true),
+        ] {
             let miners = Miners {
                 sv2: true,
                 standard,
                 ..Default::default()
             };
+            let pool = sv1_pool(Sv1Pool::Rolls(rolling)).await;
             let refusal = probe_pool(&pool, "w", miners, None).await.unwrap_err();
-            assert_eq!(refusal.code, want, "{standard}");
+            // The pool sends no job, so one that fits ends there.
+            let want = match fits {
+                true => RefusalCode::NoJob,
+                false => RefusalCode::NotStratum,
+            };
+            assert_eq!(refusal.code, want, "{rolling:?} {standard}");
         }
     }
 

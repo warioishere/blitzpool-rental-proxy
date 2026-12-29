@@ -164,6 +164,9 @@ const ONE_DROP_MS: i64 = 10 * 1000;
 struct PoolHealth {
     drops: u32,
     last_drop: i64,
+    /// Shares the proxy refused since it last proved one.
+    refused: usize,
+    refusing: Stretch,
     last_reject: Option<String>,
     /// The pool's last answers, at most [`ANSWER_WINDOW`], oldest first: was
     /// the share rejected.
@@ -249,6 +252,8 @@ impl PoolHealth {
 
     /// The rig proved a share, see [`OrderStore::note_proven`].
     fn proven(&mut self, work: f64, difficulty: f64, now: i64) {
+        self.refused = 0;
+        self.refusing = Stretch::default();
         self.books.proven(work, difficulty);
         self.due += work / difficulty;
         if !self.books.is_proven() || self.due < DUE_FROM_THIS_POOL {
@@ -274,6 +279,12 @@ impl PoolHealth {
         } else {
             self.out_of_reach = (self.out_of_reach - gap).max(0);
         }
+    }
+
+    /// The proxy did not send a share on, as it could not prove its work.
+    fn refused(&mut self, now: i64) {
+        self.refused += 1;
+        self.refusing.goes_on(now);
     }
 
     /// The order's miners are on `pool` now. It need not answer for the pool
@@ -346,6 +357,12 @@ impl PoolHealth {
         if self.out_of_reach >= PATIENCE_MS {
             let detail = "the pool's difficulty is out of reach: more than 2 hours for a share";
             return Some(detail.to_string());
+        }
+        if self.refused >= FIRST_ANSWERS && self.refusing.ms >= PATIENCE_MS {
+            return Some(format!(
+                "none of the last {} shares fits the pool's jobs; rig and pool do not work together",
+                self.refused
+            ));
         }
         let silent = self.unanswered >= ANSWER_WINDOW as u64 && self.sending.ms >= PATIENCE_MS;
         silent.then(|| {
@@ -875,6 +892,12 @@ impl OrderStore {
         h.entry(id.to_string())
             .or_default()
             .sent(submitted, now_ms());
+    }
+
+    /// A share for the order went nowhere, as its work could not be proven.
+    pub fn note_refused(&self, id: &str) {
+        let mut h = self.health.lock().unwrap();
+        h.entry(id.to_string()).or_default().refused(now_ms());
     }
 
     /// The rig proved `work` for the order by a share, sent to the pool or not,
@@ -1578,6 +1601,23 @@ mod tests {
             h.sent(shares, now);
             answer(h, now);
         }
+    }
+
+    #[tokio::test]
+    async fn a_rental_whose_shares_never_fit_the_pools_jobs_ends() {
+        let store = OrderStore::new(crate::db::test_pool().await);
+        let t = now_ms();
+        let (never, seldom) = (order(&store, "w1").await, order(&store, "w2").await);
+        mine(&store, &never, (t, 32), 0, |h, now| h.refused(now));
+        mine(&store, &seldom, (t, 32), 0, |h, now| {
+            h.refused(now);
+            if now == t + 20 * MINUTE {
+                h.proven(1_000.0, 1_000.0, now);
+            }
+        });
+        let ended = ended_at(&store, t).await;
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert!(ended[0].contains("fits the pool's jobs"), "{ended:?}");
     }
 
     #[tokio::test]

@@ -5363,40 +5363,6 @@ async fn an_sv1_miners_share_is_valid_at_its_sv1_pool() {
 }
 
 #[tokio::test]
-async fn a_miner_that_rolls_too_much_for_its_sv1_pool_is_told_not_to() {
-    let line = r#"{"id":null,"method":"mining.notify","params":["2","0000000000000000000000000000000000000000000000000000000000000000","01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff1003333333","ffffffff0100f2052a010000000000000000",[],"20000000","1702f4d5","65000000",true]}"#;
-    let twice: &'static str = format!("{line}\n{line}").leak();
-    use crate::probe::tests::{sv1_pool, Sv1Pool};
-    let ctx = sv2_ctx().await;
-    register_rig(&ctx.sellers, RIG, sv1_pool(Sv1Pool::SaysTwice(twice)).await).await;
-    let addr = spawn_sv2_proxy(ctx).await;
-    let mut miner = MockMiner::connect(addr).await.unwrap();
-    miner.setup().await.unwrap();
-    let (channel_id, _) = miner.open(RIG, 1).await.unwrap();
-    let mut allowed = Vec::new();
-    while allowed.len() < 2 {
-        let f = tokio::time::timeout(Duration::from_secs(5), read_one(&mut miner.read));
-        let Some(job) = parse_new_extended_job(&mut f.await.expect("no job").unwrap()) else {
-            continue;
-        };
-        allowed.push(job.version_rolling_allowed);
-        let share = SubmitSharesExtendedOwned {
-            channel_id,
-            sequence_number: 1,
-            job_id: job.job_id,
-            nonce: 0,
-            ntime: 0x6500_0000,
-            version: job.version | 0x20,
-            extranonce: B032Owned::try_from(vec![0u8; 8]).unwrap(),
-        };
-        let share = AnyMessageOwned::Mining(MiningOwned::SubmitSharesExtended(share));
-        let share = wire::frame_from(share);
-        miner.write.write_frame(share).await.unwrap();
-    }
-    assert_eq!(allowed, [true, false]);
-}
-
-#[tokio::test]
 async fn only_the_first_miner_of_a_rig_waits_to_find_that_its_pool_speaks_sv1() {
     use crate::probe::tests::{sv1_pool, Sv1Pool};
     // It says nothing to the SV2 handshake.
@@ -5440,4 +5406,177 @@ async fn an_sv1_miner_is_reconnected_when_an_announced_job_loses_its_extranonce(
     let change = set_extranonce_prefix(7, vec![0xCC; 8]).unwrap();
     let frames = vec![first, prev, announced, change, starts];
     assert!(sv1_jobs_from(frames).await.is_none());
+}
+
+#[tokio::test]
+async fn an_sv2_rig_leaves_the_buyers_pool_when_its_rental_ends() {
+    let ctx = sv2_ctx().await;
+    register_rig(&ctx.sellers, RIG, spawn_mock_pool(0xAA).await).await;
+    let (orders, registry) = (ctx.orders.clone(), ctx.registry.clone());
+    tokio::spawn(crate::orders::spawn_expiry(orders.clone(), registry));
+    let buyers = spawn_mock_pool(0xBB).await;
+    // A budget of one share.
+    let order = orders.create(RIG.into(), buyers, None, 0, 1e6, 0.0001);
+    let order = order.await.unwrap();
+    let addr = spawn_sv2_proxy(ctx).await;
+    let mut miners = Vec::new();
+    for _ in 0..2 {
+        let mut miner = MockMiner::connect(addr).await.unwrap();
+        miner.setup().await.unwrap();
+        let (_, prefix) = miner.open(RIG, 1).await.unwrap();
+        assert_eq!(prefix, vec![0xBB; 8]);
+        miners.push(miner);
+    }
+    orders.add_work(&order.id, 1e6, 1);
+    for miner in &mut miners {
+        let gone = async { while read_one(&mut miner.read).await.is_ok() {} };
+        tokio::time::timeout(Duration::from_secs(12), gone)
+            .await
+            .expect("still on the buyer's pool");
+    }
+    assert_eq!(first_channel_within(addr, 3).await, vec![0xAA; 8]);
+}
+
+/// The end of a rental whose pool answers a miner's shares with a reject, SV2 on
+/// either side as given.
+async fn rejects_end_the_rental(sv2_miner: bool, sv2_pool: bool) -> Option<String> {
+    let ctx = sv2_ctx().await;
+    let orders = ctx.orders.clone();
+    let pool = if sv2_pool {
+        spawn_rejecting_sv2_pool().await
+    } else {
+        crate::probe::tests::sv1_pool(crate::probe::tests::Sv1Pool::Rejects).await
+    };
+    let order = orders.create(RIG.into(), pool, None, 0, 1.0, 0.0);
+    order.await.unwrap();
+    if sv2_miner {
+        let addr = spawn_sv2_proxy(ctx).await;
+        let mut miner = MockMiner::connect(addr).await.unwrap();
+        miner.setup().await.unwrap();
+        let (cid, _) = miner.open(RIG, 1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for seq in 0..crate::orders::FIRST_ANSWERS as u32 {
+            miner.submit(cid, seq).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    } else {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = proxy.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, peer) = proxy.accept().await.unwrap();
+            let _ = crate::proto::relay::handle_seller_miner(sock, peer.to_string(), ctx).await;
+        });
+        let (r, mut w) = TcpStream::connect(addr).await.unwrap().into_split();
+        let mut lines = BufReader::new(r).lines();
+        for (id, method, params) in [
+            (1, "mining.subscribe", json!([])),
+            (2, "mining.authorize", json!([RIG, "x"])),
+        ] {
+            let request = json!({"id": id, "method": method, "params": params});
+            w.write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        sv1_read_until(&mut lines, |v| v["method"] == json!("mining.notify")).await;
+        for id in 10..10 + crate::orders::FIRST_ANSWERS {
+            let share = json!([RIG, "1", "00000000", "65000000", "600d600d"]);
+            let share = json!({"id": id, "method": "mining.submit", "params": share});
+            w.write_all(format!("{share}\n").as_bytes()).await.unwrap();
+            let answer = sv1_read_until(&mut lines, |v| v["id"] == json!(id)).await;
+            assert_ne!(answer["result"], json!(true));
+        }
+    }
+    orders.flush().await;
+    let ended = orders.take_finished(crate::orders::now_ms()).await;
+    ended.into_iter().next()?.end_detail
+}
+
+async fn spawn_rejecting_sv2_pool() -> UpstreamTarget {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool = ext_target(&listener.local_addr().unwrap().to_string(), "acct");
+    tokio::spawn(async move {
+        let (mut read, mut write) = accept_sv2_setup(&listener).await;
+        answer_open(&mut read, &mut write, 7).await;
+        for f in initial_job_frames(7, 1) {
+            write.write_frame(f).await.unwrap();
+        }
+        while let Ok(mut f) = read_one(&mut read).await {
+            let mt = wire::msg_type(&f);
+            if let Ok(Mining::SubmitSharesExtended(s)) = Mining::try_from((mt, f.payload())) {
+                let refusal = MiningOwned::SubmitSharesError(mining::SubmitSharesErrorOwned {
+                    channel_id: 7,
+                    sequence_number: s.sequence_number,
+                    error_code: Str0255Owned::try_from("not-wanted".to_string()).unwrap(),
+                });
+                let refusal = wire::frame_from(AnyMessageOwned::Mining(refusal));
+                write.write_frame(refusal).await.unwrap();
+            }
+        }
+    });
+    pool
+}
+
+#[tokio::test]
+async fn a_pools_rejects_end_the_rental_whatever_the_two_speak() {
+    for (sv2_miner, sv2_pool) in [(true, true), (true, false), (false, true), (false, false)] {
+        let detail = rejects_end_the_rental(sv2_miner, sv2_pool).await;
+        let detail = detail.unwrap_or_else(|| panic!("still on: {sv2_miner} {sv2_pool}"));
+        assert!(detail.contains("not-wanted"), "{detail}");
+    }
+}
+
+#[tokio::test]
+async fn an_sv1_miner_is_billed_at_the_target_its_sv2_pool_eased_to() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool = ext_target(&listener.local_addr().unwrap().to_string(), "acct");
+    tokio::spawn(async move {
+        let (mut read, mut write) = accept_sv2_setup(&listener).await;
+        answer_open(&mut read, &mut write, 7).await;
+        let at = |difficulty: f64| {
+            let target = translate::target_from_difficulty(difficulty);
+            set_target(7, target.to_vec()).unwrap()
+        };
+        write.write_frame(at(4000.0)).await.unwrap();
+        for f in initial_job_frames(7, 1) {
+            write.write_frame(f).await.unwrap();
+        }
+        write.write_frame(at(1000.0)).await.unwrap();
+        while let Ok(mut f) = read_one(&mut read).await {
+            let mt = wire::msg_type(&f);
+            if let Ok(Mining::SubmitSharesExtended(s)) = Mining::try_from((mt, f.payload())) {
+                let ok = SubmitSharesSuccess {
+                    channel_id: 7,
+                    last_sequence_number: s.sequence_number,
+                    new_submits_accepted_count: 1,
+                    new_shares_sum: 0,
+                };
+                let ok = AnyMessageOwned::Mining(MiningOwned::SubmitSharesSuccess(ok));
+                write.write_frame(wire::frame_from(ok)).await.unwrap();
+            }
+        }
+    });
+    let ctx = sv2_ctx().await;
+    let orders = ctx.orders.clone();
+    let order = orders.create(RIG.into(), pool, None, 0, 1.0, 0.0);
+    let order = order.await.unwrap();
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = proxy.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (sock, peer) = proxy.accept().await.unwrap();
+        let _ = crate::proto::relay::handle_seller_miner(sock, peer.to_string(), ctx).await;
+    });
+    let (r, mut w) = TcpStream::connect(addr).await.unwrap().into_split();
+    let mut lines = BufReader::new(r).lines();
+    let login = json!({"id": 2, "method": "mining.authorize", "params": [RIG, "x"]});
+    let hello = json!({"id": 1, "method": "mining.subscribe", "params": []});
+    w.write_all(format!("{hello}\n{login}\n").as_bytes())
+        .await
+        .unwrap();
+    sv1_read_until(&mut lines, |v| v["method"] == json!("mining.notify")).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let share = json!([RIG, "1", "00000000", "65000000", "600d600d"]);
+    let share = json!({"id": 9, "method": "mining.submit", "params": share});
+    w.write_all(format!("{share}\n").as_bytes()).await.unwrap();
+    sv1_read_until(&mut lines, |v| v["id"] == json!(9)).await;
+    assert_eq!(booked(&orders, &order.id).await, (1, 1000.0));
 }

@@ -255,20 +255,38 @@ fn a_block_is_forwarded_even_below_the_pool_target() {
     // A network target easier than the pool's (regtest): a share that misses
     // the pool target but solves a block still goes up.
     const REGTEST_BITS: u32 = 0x207f_ffff;
-    let n = (0u32..2_000_000)
-        .find(|n| {
-            let h = oracle_hash_bits(*n, REGTEST_BITS);
-            le_leq(&h, &down()) && !le_leq(&h, &up())
-        })
-        .unwrap();
+    let block = |meets_miners: bool| {
+        (0u32..2_000_000)
+            .find(|n| {
+                let h = oracle_hash_bits(*n, REGTEST_BITS);
+                h[31] < 0x7f && le_leq(&h, &down()) == meets_miners && !le_leq(&h, &up())
+            })
+            .unwrap()
+    };
     let mut g = ShareGate::extended(PREFIX.to_vec(), 4, Some(&up()), &[0xff; 32], 0.0);
     g.force_downstream(Target::from_le_bytes(down()));
     g.on_extended_job(job(1));
     g.on_prev_hash(prev_hash_bits(1, REGTEST_BITS));
     assert!(matches!(
-        g.check_extended(&share(1, n)),
-        Verdict::Forward { measured: Some(_) }
+        g.check_extended(&share(1, block(true))),
+        Verdict::Block { measured: Some(_) }
     ));
+    // Easier than the miner's own target: worth no more than any other.
+    let easy = g.check_extended(&share(1, block(false)));
+    assert_eq!(easy, Verdict::Block { measured: None });
+    assert!(easy.proven());
+}
+
+#[test]
+fn what_is_found_on_a_job_the_pool_replaced_within_the_block_still_counts() {
+    let (mut g, job_id) = sv1_gate();
+    let mut next: serde_json::Value = serde_json::from_str(&notify_line()).unwrap();
+    next["params"][0] = "another".into();
+    assert_eq!(next["params"][8], true);
+    let line = g.line_to_miner(format!("{next}\n")).unwrap();
+    assert!(line.contains("true"), "the miner is told as the pool says");
+    let n = nonce_where(|h| le_leq(h, &up()));
+    assert!(g.check(&submit_line(&job_id, n)).proven());
 }
 
 #[test]
@@ -838,9 +856,32 @@ fn version_bits_the_pool_does_not_allow_are_not_proven() {
     let mut rolled = share(2, PROVEN_NONCE);
     rolled.nonce = 1;
     rolled.version |= 0x0000_2000;
-    g.check_extended(&rolled);
-    assert!(!g.overrolled());
+    assert!(g.may_roll(2, rolled.version));
     rolled.version |= 0x0000_0020;
     assert!(g.check_extended(&rolled).measured().is_none());
-    assert!(g.overrolled());
+}
+
+#[test]
+fn a_device_that_hides_its_easy_shares_shows_what_it_really_mines() {
+    let mut g = gate();
+    let measured = diff(down());
+    // What an honest miner sends, then only shares 64 times as hard.
+    let mut last = 0;
+    let mut next = |g: &mut ShareGate, least: f64| loop {
+        last += 1;
+        let hash = oracle_hash(last);
+        if le_leq(&hash, &down()) && diff(hash) >= least {
+            g.check_extended(&share(1, last));
+            return;
+        }
+    };
+    for n in 0..200 {
+        next(&mut g, 0.0);
+        let work = g.work(measured);
+        assert!((measured..3.0 * measured).contains(&work), "{n}: {work}");
+    }
+    for _ in 0..WORTHS {
+        next(&mut g, 64.0 * measured);
+    }
+    assert!(g.work(measured) > 60.0 * measured);
 }
